@@ -233,8 +233,9 @@ about a missing operation (CP-LRP's `"gate"` on GPT-2).
 
 ## Conservation and interpretation
 
-Conservation (input relevance summing to the explained output) holds exactly only when nothing
-else absorbs relevance:
+`scripts/lrp_conservation_plot.py` plots input relevance against the explained logit for any
+model. Conservation (input relevance summing to the explained output) holds exactly only when
+nothing else absorbs relevance:
 
 - Biases, including LayerNorm biases, absorb relevance. Zero them to check conservation.
 - Under the Half-rule the MoE router receives relevance through the routing product and passes
