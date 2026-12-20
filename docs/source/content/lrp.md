@@ -307,6 +307,21 @@ if not coverage.ok:
 Unlike `lrp_rules`, the survey does not require evaluation mode, and it leaves the model
 unchanged.
 
+The coverage also classifies every norm by its structural position, for use with filters:
+`coverage.norms(group)` returns the canonical names in one group — `pre` and `post` (a
+block's pre- and post-norm slots, `post` by the adapters' `*_post` naming contract), `attn`
+(norms inside attention: q/k norms, DeepSeek's bottleneck norms), `final` (the readout
+norm), `other` (everything else, e.g. embedding norms). `.detail()` annotates the
+`ln:detach` sites with their groups. The classification is structural, so a model may file
+a norm where you would not (BERT's post-attention norm lives inside HF's attention module
+and lands in `attn`); the per-name filter is the override:
+
+```python
+coverage = lrp_coverage(model, ["ln:detach"])
+with lrp_rules(model, ["ln:detach"], filters={"ln:detach": coverage.norms("attn")}):
+    ...  # the LN-rule on q/k norms only
+```
+
 ### Errors and warnings
 
 Every error is an `LRPError` and also the builtin named above, so existing `except ValueError`

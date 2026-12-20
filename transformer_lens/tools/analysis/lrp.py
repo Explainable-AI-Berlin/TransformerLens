@@ -1053,6 +1053,62 @@ def _validated_filters(
     return out
 
 
+_NORM_GROUPS = ("pre", "post", "attn", "final", "other")
+
+
+def _norm_groups(model: TransformerBridge) -> dict[str, str]:
+    """Structural group of every norm's canonical name, for :meth:`LRPCoverage.norms`.
+
+    ``attn``: inside an attention component (q/k norms, bottleneck norms); ``post``: a
+    block slot named ``*_post`` (the adapters' naming contract for post-norms); ``pre``:
+    any other block slot; ``final``: the root readout norm; ``other``: the rest.
+    """
+    trees = [*model.original_model.named_modules(), *model.named_modules()]
+
+    def stripped(path: str) -> list[str]:
+        return [part for part in path.split(".") if part != "_original_component"]
+
+    modules = list({id(m): (stripped(n), n, m) for n, m in trees}.values())
+    attn_paths = [path for path, _, m in modules if isinstance(m, AttentionBridge)]
+    block_paths = [path for path, _, m in modules if isinstance(m, _BLOCKS)]
+    # The raw HF norms inside norm bridges would repeat each bridge under its HF alias.
+    wrapped = {
+        id(m.original_component)
+        for _, _, m in modules
+        if isinstance(m, NormalizationBridge) and m.original_component is not None
+    }
+
+    def under(path: list[str], prefixes: list[list[str]]) -> Optional[list[str]]:
+        inside = (p for p in prefixes if len(path) > len(p) and path[: len(p)] == p)
+        return next(inside, None)
+
+    groups: dict[str, str] = {}
+    for path, module_name, module in modules:
+        plain_norm = not isinstance(module, GeneralizedComponent) and (
+            "Norm" in type(module).__name__
+        )
+        if isinstance(module, NormalizationBridge):
+            hf_norm = module.original_component
+            if hf_norm is None or isinstance(hf_norm, nn.Identity):
+                continue
+        elif not plain_norm or id(module) in wrapped:
+            continue
+        label = _name(module, module_name)
+        block = under(path, block_paths)
+        if under(path, attn_paths) is not None:
+            group = "attn"
+        elif block is not None and len(path) == len(block) + 1:
+            # The slot name is the bridge's contract (ln1_post); the walked path only has
+            # HF's alias (post_attention_layernorm), so take it from the canonical label.
+            group = "post" if label.rsplit(".", 1)[-1].endswith("_post") else "pre"
+        elif block is None and len(path) == 1 and "ln_final" in path[0]:
+            group = "final"
+        else:
+            group = "other"
+        groups.setdefault(label, group)
+    return groups
+
+
 def compress_keys(keys: Collection[str]) -> str:
     """Component names with consecutive block indices collapsed into ranges.
 
@@ -1097,11 +1153,24 @@ class LRPCoverage:
     applied: dict[LRPRule, list[str]]
     unsupported: dict[LRPRule, dict[str, str]]
     excluded: dict[LRPRule, list[str]] = field(default_factory=dict)
+    norm_groups: dict[str, str] = field(default_factory=dict)
 
     @property
     def ok(self) -> bool:
         """Whether every surveyed rule can be applied everywhere it is needed."""
         return not any(self.unsupported.values())
+
+    def norms(self, group: str) -> list[str]:
+        """The canonical names of the model's norms in one structural group.
+
+        Groups: ``pre`` and ``post`` (a block's pre- and post-norm slots), ``attn``
+        (norms inside attention: q/k norms, bottleneck norms), ``final`` (the readout
+        norm), ``other``. The names feed straight into a filter:
+        ``filters={"ln:detach": coverage.norms("pre") + coverage.norms("final")}``.
+        """
+        if group not in _NORM_GROUPS:
+            raise LRPConfigError(f"unknown norm group {group!r}: one of {_NORM_GROUPS}.")
+        return [name for name, found in self.norm_groups.items() if found == group]
 
     def __str__(self) -> str:
         """One line per rule: site counts, plus the unsupported components and one reason."""
@@ -1133,6 +1202,11 @@ class LRPCoverage:
                 lines.append(f"  unsupported  {component}: {reason}")
             if self.excluded.get(rule):
                 lines.append(f"  excluded     {compress_keys(self.excluded[rule])}")
+            if rule == "ln:detach" and self.applied.get(rule) and self.norm_groups:
+                for group in _NORM_GROUPS:
+                    members = [n for n in self.applied[rule] if self.norm_groups.get(n) == group]
+                    if members:
+                        lines.append(f"  {f'[{group}]':<13}{compress_keys(members)}")
             if (
                 not self.applied[rule]
                 and not self.unsupported[rule]
@@ -1195,7 +1269,12 @@ def lrp_coverage(
             # attention output installs attention rules that would still be wrong).
             applied[rule] = [name for name in inst.sites[rule] if name not in unsupported[rule]]
             excluded[rule] = inst.excluded[rule]
-    return LRPCoverage(applied=applied, unsupported=unsupported, excluded=excluded)
+    return LRPCoverage(
+        applied=applied,
+        unsupported=unsupported,
+        excluded=excluded,
+        norm_groups=_norm_groups(model),
+    )
 
 
 # Frames between lrp_rules and its caller: contextlib and runtime type-check wrappers.

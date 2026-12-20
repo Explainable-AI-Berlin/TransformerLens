@@ -114,6 +114,44 @@ def test_site_prefixes_expand_to_every_defined_rule_under_them() -> None:
     assert set(expanded.applied) == {"shared_expert_out:half", "shared_expert_mlp:half"}
 
 
+@pytest.mark.parametrize(
+    "arch, expectations",
+    [
+        ("gpt2", {"pre": 4, "post": 0, "attn": 0, "final": 1, "other": 0}),
+        ("qwen3", {"pre": 4, "post": 0, "attn": 4, "final": 1, "other": 0}),
+        ("gemma2", {"pre": 4, "post": 4, "attn": 0, "final": 1, "other": 0}),
+    ],
+)
+def test_norm_groups_classify_structurally(arch: str, expectations: dict) -> None:
+    coverage = lrp_coverage(_bridge(arch), ["ln:detach"])
+    counts = {group: len(coverage.norms(group)) for group in expectations}
+    assert counts == expectations
+    # Every applied norm lands in exactly one group: the accessor partitions the sites.
+    grouped = [name for group in expectations for name in coverage.norms(group)]
+    assert sorted(grouped) == sorted(coverage.applied["ln:detach"])
+    assert all(name.endswith("_post") for name in coverage.norms("post"))
+
+
+def test_norm_groups_include_attention_internal_norms() -> None:
+    # Qwen3's q/k norms and DeepSeek's bottleneck norms are submodules of attention.
+    coverage = lrp_coverage(_bridge("qwen3"), ["ln:detach"])
+    assert {name.rsplit(".", 1)[-1] for name in coverage.norms("attn")} == {"q_norm", "k_norm"}
+    coverage = lrp_coverage(_bridge("deepseek_v2", dtype=torch.float32), ["ln:detach"])
+    kinds = {name.rsplit(".", 1)[-1] for name in coverage.norms("attn")}
+    assert kinds == {"q_a_layernorm", "kv_a_layernorm"}
+
+
+def test_norm_groups_feed_filters_round_trip() -> None:
+    model = _bridge("qwen3")
+    coverage = lrp_coverage(model, ["ln:detach"])
+    keep = coverage.norms("pre") + coverage.norms("final")
+    with lrp_rules(model, ["ln:detach"], filters={"ln:detach": keep}) as sites:
+        assert sorted(sites["ln:detach"]) == sorted(keep)
+    assert "[pre]" in coverage.detail() and "[attn]" in coverage.detail()
+    with pytest.raises(LRPConfigError, match="unknown norm group 'qk'"):
+        coverage.norms("qk")
+
+
 def test_compress_keys_collapses_consecutive_blocks_per_suffix() -> None:
     keys = ["blocks.0.ln1", "blocks.1.ln1", "blocks.3.ln1", "ln_final", "blocks.2.attn"]
     assert compress_keys(keys) == "blocks.0-1.ln1, blocks.3.ln1, blocks.2.attn, ln_final"
