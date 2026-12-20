@@ -1,0 +1,106 @@
+"""The non-fatal coverage survey: ``lrp_coverage`` reports what ``lrp_rules`` would do."""
+
+from __future__ import annotations
+
+from typing import Any, Callable
+
+import pytest
+import torch
+
+from tests.unit.tools.test_lrp import _bridge, _tokens
+from tests.unit.tools.test_lrp_coverage import _native
+from transformer_lens.model_bridge import TransformerBridge
+from transformer_lens.tools.analysis import lrp_coverage, lrp_rules
+from transformer_lens.tools.analysis.lrp import (
+    ALL_RULES,
+    DEFAULT_RULES,
+    LRPConfigError,
+    compress_keys,
+)
+
+
+def _hook_count(model: TransformerBridge) -> int:
+    modules = {id(m): m for tree in (model, model.original_model) for m in tree.modules()}
+    return sum(len(m._forward_hooks) + len(m._forward_pre_hooks) for m in modules.values())
+
+
+def test_survey_matches_what_lrp_rules_installs() -> None:
+    model = _bridge("gpt2")
+    coverage = lrp_coverage(model, DEFAULT_RULES)
+    assert coverage.ok
+    with lrp_rules(model) as sites:
+        assert coverage.applied == sites
+
+
+def test_default_survey_covers_every_rule_including_exclusive_pairs() -> None:
+    model = _bridge("gpt2")
+    coverage = lrp_coverage(model)
+    assert set(coverage.applied) == set(ALL_RULES)
+    # Both members of each exclusive pair are surveyed, which lrp_rules cannot do at once.
+    assert coverage.applied["ah"] and coverage.applied["attn_half"]
+    # GPT-2's MLP is ungated: the product rules have nothing to act on, which is not an error.
+    assert not coverage.applied["half"] and not coverage.unsupported["half"]
+    assert coverage.ok
+
+
+def test_survey_collects_unsupported_components_instead_of_raising() -> None:
+    model = _native()  # Its MLP calls the activation as a function: identity raises on entry.
+    coverage = lrp_coverage(model, DEFAULT_RULES)
+    assert not coverage.ok
+    assert coverage.applied["ln"] and len(coverage.applied["ah"]) == 2
+    assert set(coverage.unsupported["identity"]) == {"blocks.0.mlp", "blocks.1.mlp"}
+    assert "no activation module" in coverage.unsupported["identity"]["blocks.0.mlp"]
+    assert "unsupported" in str(coverage) and "blocks.0.mlp" in coverage.detail()
+
+
+def test_survey_reports_structurally_refused_components_per_rule() -> None:
+    # LFM2 alternates a gated short convolution with attention: a token mixer outside 'ah'.
+    model = _bridge("lfm2", dtype=torch.float32)
+    coverage = lrp_coverage(model, ["ln", "ah"])
+    assert not coverage.ok and not coverage.unsupported["ln"]
+    (reason,) = coverage.unsupported["ah"].values()
+    assert "token mixer" in reason and len(coverage.applied["ah"]) == 1
+
+
+def test_survey_drops_applied_sites_a_structural_refusal_overrules() -> None:
+    # HRM-Text gates each attention output: attn_half would install but still be wrong.
+    model = _bridge("hrm_text")
+    coverage = lrp_coverage(model, ["attn_half"])
+    assert not coverage.ok
+    for component, reason in coverage.unsupported["attn_half"].items():
+        assert "gated output" in reason
+        assert component not in coverage.applied["attn_half"]
+
+
+@pytest.mark.parametrize("factory", [lambda: _bridge("gpt2"), _native])
+def test_survey_leaves_the_model_unchanged(factory: Callable[[], TransformerBridge]) -> None:
+    model = factory()
+    plain = model(_tokens())  # Also lets the bridge wire its own lazy capture hooks.
+    before = _hook_count(model)
+    lrp_coverage(model)
+    assert _hook_count(model) == before
+    assert torch.equal(model(_tokens()), plain)
+
+
+def test_survey_validates_an_explicit_rule_set() -> None:
+    model = _bridge("gpt2")
+    with pytest.raises(LRPConfigError, match="rewrite the same"):
+        lrp_coverage(model, ["ah", "attn_half"])
+    with pytest.raises(LRPConfigError, match="nonempty"):
+        lrp_coverage(model, [])
+    a_string: Any = "ln"
+    with pytest.raises(LRPConfigError, match="not the string"):
+        lrp_coverage(model, a_string)
+
+
+def test_survey_applies_group_semantics_gate_absorbs_identity() -> None:
+    model = _bridge("llama")
+    together = lrp_coverage(model, ["gate", "identity"])
+    assert together.applied["gate"] and not together.applied["identity"]
+    alone = lrp_coverage(model, ["identity"])
+    assert alone.applied["identity"]
+
+
+def test_compress_keys_collapses_consecutive_blocks_per_suffix() -> None:
+    keys = ["blocks.0.ln1", "blocks.1.ln1", "blocks.3.ln1", "ln_final", "blocks.2.attn"]
+    assert compress_keys(keys) == "blocks.0-1.ln1, blocks.3.ln1, blocks.2.attn, ln_final"

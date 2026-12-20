@@ -37,6 +37,8 @@ Tools:
       under which gradients become layer-wise relevance propagation gradients, so
       activation times gradient at any hook point is relevance and attribution
       patching becomes relevance patching (RelP). Forward outputs are unchanged.
+      ``lrp_coverage`` surveys what the rules would cover on a model without
+      raising at the first unsupported component.
     - projection_kernel: Basis-invariant subspace overlap and TransformerBridge
       attention-head OQ/OK/OV affinity.
     - sparse_probing: Leakage-safe k-sparse binary probes over supplied
@@ -93,6 +95,7 @@ from transformer_lens.tools.analysis.lrp import (
     LRPRuntimeError,
     LRPUnsupportedError,
     LRPWarning,
+    lrp_coverage,
     lrp_rules,
 )
 from transformer_lens.tools.analysis.projection_kernel import (
@@ -139,6 +142,7 @@ __all__ = [
     "intervened_logits",
     "logit_lens",
     "logit_readout",
+    "lrp_coverage",
     "lrp_rules",
     "mean_difference_basis",
     "neuron_basis",

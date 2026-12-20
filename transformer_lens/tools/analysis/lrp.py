@@ -4,8 +4,9 @@ Inside :func:`lrp_rules`, gradients through norms, attention, gated products and
 are replaced so that ``activation * gradient`` at a hook point is an LRP relevance, with a
 bit-identical forward: CP-LRP's AH-rule (Ali et al., 2022) or AttnLRP's uniform rule
 (Achtibat et al., 2024) on attention, the LN-, Half- and Identity-rule as in RelP, and
-CP-LRP's constant gates as in LXT. First-order and eager mode only. See
-``docs/source/content/lrp.md``.
+CP-LRP's constant gates as in LXT. First-order and eager mode only.
+:func:`lrp_coverage` surveys what the rules would cover on a model, without raising at
+the first unsupported component. See ``docs/source/content/lrp.md``.
 
 References:
     - Ali et al. (2022), "XAI for Transformers: Better Explanations through Conservative
@@ -36,6 +37,7 @@ import itertools
 import sys
 import warnings
 from contextlib import contextmanager
+from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -671,24 +673,63 @@ class _Installer:
             self.hook(module, tripwire)
 
 
-def _unsupported(model: nn.Module, rules: Collection[LRPRule]) -> list[str]:
-    """Components that a requested rule cannot cover, each with the rules to drop."""
-    found, requested = [], set(rules)
+def _install(
+    model: TransformerBridge,
+    inst: _Installer,
+    requested: Collection[LRPRule],
+    record: Optional[Callable[[LRPRule, nn.Module, LRPUnsupportedError], None]] = None,
+) -> None:
+    """Install every requested rule on ``model``; ``record`` absorbs each component's
+    ``LRPUnsupportedError`` instead of letting it propagate (the coverage survey)."""
+    for module in model.modules():
+        for rule in requested:
+            try:
+                if rule == "ln":
+                    inst.ln(module)
+                elif rule == "identity":
+                    inst.identity(module)
+                elif rule in _ATTENTION_SCALES:
+                    inst.attention(module, rule)
+                else:
+                    inst.products(module, rule)
+            except LRPUnsupportedError as error:
+                if record is None:
+                    raise
+                record(rule, module, error)
+    if "identity" in requested and softcap_enabled(
+        getattr(model.cfg, "output_logits_soft_cap", None)
+    ):
+        # An extension: RelP and AttnLRP prescribe no rule for the softcap.
+        inst.between(model.unembed, model.original_model, "final-logit softcap", output=True)
+    try:
+        inst.uncovered(model)
+    except LRPUnsupportedError:
+        # Only nonstandard MoE experts raise here, and only when an activation rule is
+        # requested; the module loop above then already recorded the same component.
+        if record is None:
+            raise
+
+
+def _unsupported(model: nn.Module, rules: Collection[LRPRule]) -> list[tuple[str, str, str]]:
+    """``(name, class, reason)`` for components a requested rule cannot cover; each reason
+    names the rules to drop."""
+    found: list[tuple[str, str, str]] = []
+    requested = set(rules)
     mixer = "token mixer: use rules without 'ah', 'attn_half', 'half' or 'gate'"
     for module_name, module in model.named_modules():
-        label = f"{_name(module, module_name)} ({type(module).__name__})"
+        name, kind = _name(module, module_name), type(module).__name__
         if isinstance(module, (OpaqueBlockBridge, AltUpBlockBridge)):
-            found.append(f"{label}: not supported")
+            found.append((name, kind, "not supported"))
         elif isinstance(module, GatedRMSNormBridge) and {"ln", "half", "gate"} & requested:
-            found.append(f"{label}: gated norm: use rules without 'ln', 'half' or 'gate'")
+            found.append((name, kind, "gated norm: use rules without 'ln', 'half' or 'gate'"))
         elif isinstance(module, AttentionBridge) and _gated_attention(module):
             q_gate = getattr(module.config, "gated_q_proj", False)
             if {"half", "attn_half"} & requested or (q_gate and "gate" in requested):
-                found.append(f"{label}: gated output: use rules without 'half' or 'attn_half'")
+                found.append((name, kind, "gated output: use rules without 'half' or 'attn_half'"))
         elif isinstance(module, _BLOCKS) and {"ah", "attn_half", "half", "gate"} & requested:
             # Token mixers other than attention: SSM, linear attention, gated convolution.
             found += [
-                f"{_name(child, f'{module_name}.{key}')} ({type(child).__name__}): {mixer}"
+                (_name(child, f"{module_name}.{key}"), type(child).__name__, mixer)
                 for key, child in module.named_children()
                 if isinstance(child, GeneralizedComponent) and not isinstance(child, _BLOCK_PARTS)
             ]
@@ -719,6 +760,133 @@ def _validated(rules: Optional[Collection[LRPRule]]) -> list[LRPRule]:
                 f"without both, keeping {first!r} or {second!r}."
             )
     return requested
+
+
+def compress_keys(keys: Collection[str]) -> str:
+    """Component names with consecutive block indices collapsed into ranges.
+
+    Example:
+        >>> compress_keys(["blocks.0.ln1", "blocks.1.ln1", "blocks.2.ln1", "ln_final"])
+        'blocks.0-2.ln1, ln_final'
+    """
+    by_suffix: dict[str, list[int]] = {}
+    other: list[str] = []
+    for key in keys:
+        head, _, tail = key.partition(".")
+        index, _, suffix = tail.partition(".")
+        if head == "blocks" and index.isdigit():
+            by_suffix.setdefault(suffix, []).append(int(index))
+        else:
+            other.append(key)
+    parts = []
+    for suffix, indices in by_suffix.items():
+        indices.sort()
+        i = 0
+        while i < len(indices):
+            j = i
+            while j + 1 < len(indices) and indices[j + 1] == indices[j] + 1:
+                j += 1
+            span = f"blocks.{indices[i]}" if i == j else f"blocks.{indices[i]}-{indices[j]}"
+            parts.append(f"{span}.{suffix}" if suffix else span)
+            i = j + 1
+    return ", ".join(parts + other)
+
+
+@dataclass(frozen=True)
+class LRPCoverage:
+    """What :func:`lrp_rules` would cover, per rule, from :func:`lrp_coverage`.
+
+    ``applied`` maps each surveyed rule to the components it would be installed on, and
+    ``unsupported`` to the components it cannot cover, with the reason. A rule with
+    neither has nothing to act on in this model (harmless). ``lrp_rules`` with the same
+    rules succeeds exactly when ``ok`` holds.
+    """
+
+    applied: dict[LRPRule, list[str]]
+    unsupported: dict[LRPRule, dict[str, str]]
+
+    @property
+    def ok(self) -> bool:
+        """Whether every surveyed rule can be applied everywhere it is needed."""
+        return not any(self.unsupported.values())
+
+    def __str__(self) -> str:
+        """One line per rule: site counts, plus the unsupported components and one reason."""
+        lines = []
+        for rule in self.applied:
+            good, bad = self.applied[rule], self.unsupported[rule]
+            counts = [f"applied {len(good)}"] * bool(good) + [f"unsupported {len(bad)}"] * bool(bad)
+            line = f"{rule:10s} {', '.join(counts) if counts else 'nothing to act on'}"
+            if bad:
+                line += f"   {compress_keys(list(bad))}: {next(iter(bad.values()))}"
+            lines.append(line)
+        lines.append("(.detail() lists every component)")
+        return "\n".join(lines)
+
+    # A bare `lrp_coverage(model)` in a notebook shows repr: keep it as readable as print.
+    __repr__ = __str__
+
+    def detail(self) -> str:
+        """Every applied and unsupported component of every surveyed rule, with reasons."""
+        lines = []
+        for rule in self.applied:
+            lines.append(f"{rule}:")
+            if self.applied[rule]:
+                lines.append(f"  applied      {compress_keys(self.applied[rule])}")
+            for component, reason in self.unsupported[rule].items():
+                lines.append(f"  unsupported  {component}: {reason}")
+            if not self.applied[rule] and not self.unsupported[rule]:
+                lines.append(f"  no {_TARGETS[rule]} in this model")
+        return "\n".join(lines)
+
+
+def lrp_coverage(
+    model: TransformerBridge, rules: Optional[Collection[LRPRule]] = None
+) -> LRPCoverage:
+    """Survey what :func:`lrp_rules` would cover on ``model``, without raising.
+
+    The rules are installed temporarily and removed before returning: no forward runs,
+    the model is left unchanged, and every unsupported component is reported instead of
+    only the first. Unlike ``lrp_rules``, the survey does not require evaluation mode.
+
+    Args:
+        model: The ``TransformerBridge`` to survey.
+        rules: A rule set, surveyed together exactly as ``lrp_rules`` would apply it (so
+            ``"gate"`` absorbs the gated activations that ``"identity"`` would otherwise
+            claim). ``None`` surveys every rule separately, so the mutually exclusive
+            rules can be compared side by side.
+
+    Returns:
+        The per-rule coverage; ``print`` it for a summary, ``.detail()`` for every
+        component, ``.ok`` for whether ``lrp_rules`` with the same rules would install.
+
+    Raises:
+        LRPConfigError: ``rules`` is given and empty, unknown, mutually exclusive, or a
+            string instead of a collection.
+    """
+    groups = [[rule] for rule in ALL_RULES] if rules is None else [_validated(rules)]
+    applied: dict[LRPRule, list[str]] = {}
+    unsupported: dict[LRPRule, dict[str, str]] = {}
+
+    def record(rule: LRPRule, module: nn.Module, error: LRPUnsupportedError) -> None:
+        unsupported[rule].setdefault(_name(module), str(error))
+
+    for group in groups:
+        for rule in group:
+            unsupported[rule] = {
+                name: f"{kind}: {reason}" for name, kind, reason in _unsupported(model, [rule])
+            }
+        inst = _Installer(group)
+        try:
+            _install(model, inst, group, record)
+        finally:
+            for handle in inst.handles:
+                handle.remove()
+        for rule in group:
+            # A component can be both installable and structurally refused (a gated
+            # attention output installs attention rules that would still be wrong).
+            applied[rule] = [name for name in inst.sites[rule] if name not in unsupported[rule]]
+    return LRPCoverage(applied=applied, unsupported=unsupported)
 
 
 # Frames between lrp_rules and its caller: contextlib and runtime type-check wrappers.
@@ -803,27 +971,15 @@ def lrp_rules(
         raise LRPConfigError(str(error)) from error
     unsupported = _unsupported(model, requested)
     if unsupported:
-        raise LRPUnsupportedError(f"LRP rules {requested} cannot cover: {'; '.join(unsupported)}")
+        raise LRPUnsupportedError(
+            f"LRP rules {requested} cannot cover: "
+            + "; ".join(f"{name} ({kind}): {reason}" for name, kind, reason in unsupported)
+        )
 
     inst = _Installer(requested)
     _ACTIVE.update(keys)
     try:
-        for module in model.modules():
-            for rule in requested:
-                if rule == "ln":
-                    inst.ln(module)
-                elif rule == "identity":
-                    inst.identity(module)
-                elif rule in _ATTENTION_SCALES:
-                    inst.attention(module, rule)
-                else:
-                    inst.products(module, rule)
-        if "identity" in requested and softcap_enabled(
-            getattr(model.cfg, "output_logits_soft_cap", None)
-        ):
-            # An extension: RelP and AttnLRP prescribe no rule for the softcap.
-            inst.between(model.unembed, model.original_model, "final-logit softcap", output=True)
-        inst.uncovered(model)
+        _install(model, inst, requested)
         _warn(model, rules, requested, inst.sites)
         yield inst.sites
     finally:

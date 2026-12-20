@@ -216,6 +216,29 @@ Each rule checks on every forward that needs gradients that it ran where it appl
 bypass raises instead of giving ordinary gradients. Run the model and all submodules in
 evaluation mode; `lrp_rules` raises `LRPConfigError` (a `ValueError`) on entry otherwise.
 
+### Surveying a model
+
+`lrp_coverage(model, rules)` reports what `lrp_rules` would cover without raising at the
+first unsupported component and without running a forward: per rule, the components it
+would be installed on and, for each component it cannot cover, the reason. `rules=None`
+surveys every rule separately, so the mutually exclusive pairs can be compared; a given
+list is surveyed together, exactly as `lrp_rules` would apply it (under
+`["gate", "identity"]` the gate rule absorbs the gated activations). `lrp_rules` with the
+same rules installs exactly when the survey's `ok` holds; runtime-only failures (the
+rows above that raise `RuntimeError` on the forward) are beyond a static survey.
+
+```python
+from transformer_lens.tools.analysis import lrp_coverage
+
+print(lrp_coverage(model))  # One line per rule; .detail() lists every component.
+coverage = lrp_coverage(model, ["ln", "attn_half", "half", "identity"])
+if not coverage.ok:
+    print(coverage.unsupported)  # rule -> {component: reason}
+```
+
+Unlike `lrp_rules`, the survey does not require evaluation mode, and it leaves the model
+unchanged.
+
 ### Errors and warnings
 
 Every error is an `LRPError` and also the builtin named above, so existing `except ValueError`
