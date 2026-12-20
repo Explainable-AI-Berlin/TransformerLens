@@ -33,7 +33,8 @@ Tools:
       the ``logit_readout`` kernel that reads any ``d_model`` vector through the
       real final norm, unembedding and adapter output transform, chunked over
       the vocabulary with target ranks, top-k and vocabulary subsets.
-    - lrp: LRP rules (LN, AH, Half, Identity) for backward passes: a context manager
+    - lrp: LRP rules (``site:effect``, e.g. ``ln:detach``, ``attn_av:detach``,
+      ``mlp:half``, ``act:identity``) for backward passes: a context manager
       under which gradients become layer-wise relevance propagation gradients, so
       activation times gradient at any hook point is relevance and attribution
       patching becomes relevance patching (RelP). Forward outputs are unchanged.

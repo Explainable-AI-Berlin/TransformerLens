@@ -2,11 +2,16 @@
 
 Inside :func:`lrp_rules`, gradients through norms, attention, gated products and activations
 are replaced so that ``activation * gradient`` at a hook point is an LRP relevance, with a
-bit-identical forward: CP-LRP's AH-rule (Ali et al., 2022) or AttnLRP's uniform rule
-(Achtibat et al., 2024) on attention, the LN-, Half- and Identity-rule as in RelP, and
-CP-LRP's constant gates as in LXT. First-order and eager mode only.
-:func:`lrp_coverage` surveys what the rules would cover on a model, without raising at
-the first unsupported component. See ``docs/source/content/lrp.md``.
+bit-identical forward. A rule is ``site:effect``: the site names the treated operation
+(``ln``, ``act``, ``mlp``, ``attn_qk``, ``attn_av``, ``attn_out``, ``routing``,
+``expert_mlp``, ``shared_expert_out``, ``shared_expert_mlp``) and the effect the gradient
+surgery (``half`` halves the gradient into each factor of a product, ``detach`` detaches the
+modulating factor, ``identity`` rewires the backward as ``f(x) / x``). ``ln:detach`` is the
+LN-rule, ``attn_av:detach`` the AH-rule of CP-LRP (Ali et al., 2022), ``attn:half`` AttnLRP's
+uniform rule (Achtibat et al., 2024), the ``:detach`` products CP-LRP's constant gates as in
+LXT. First-order and eager mode only. :func:`lrp_coverage` surveys what the rules would cover
+on a model, without raising at the first unsupported component. See
+``docs/source/content/lrp.md``.
 
 References:
     - Ali et al. (2022), "XAI for Transformers: Better Explanations through Conservative
@@ -38,16 +43,7 @@ import sys
 import warnings
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import (
-    TYPE_CHECKING,
-    Any,
-    Callable,
-    Collection,
-    Iterator,
-    Literal,
-    Optional,
-    Union,
-)
+from typing import TYPE_CHECKING, Any, Callable, Collection, Iterator, Optional, Union
 
 import torch
 from torch import nn
@@ -76,26 +72,73 @@ from transformer_lens.utilities.activation_functions import softcap_enabled
 if TYPE_CHECKING:
     from transformer_lens.model_bridge import TransformerBridge
 
-LRPRule = Literal["ln", "ah", "attn_half", "half", "gate", "identity"]
-ALL_RULES: tuple[LRPRule, ...] = ("ln", "ah", "attn_half", "half", "gate", "identity")
-DEFAULT_RULES: tuple[LRPRule, ...] = ("ln", "ah", "half", "identity")
-_EXCLUSIVE = ({"ah", "attn_half"}, {"half", "gate"})
+LRPRule = str
+"""A rule, spelled ``site:effect``; a site prefix selects every site under it (``attn:half``)."""
+
+# Site -> the effects defined for it. A pair (site, effect) is a rule; anything else is a
+# config error whose message says why the cell is empty.
+_CELLS: dict[str, tuple[str, ...]] = {
+    "ln": ("detach",),
+    "act": ("identity",),
+    "mlp": ("half", "detach"),
+    "attn_qk": ("half",),
+    "attn_av": ("half", "detach"),
+    "attn_out": ("detach",),
+    "routing": ("half", "detach"),
+    "expert_mlp": ("half", "detach"),
+    "shared_expert_out": ("half", "detach"),
+    "shared_expert_mlp": ("half", "detach"),
+}
+_EFFECTS = ("half", "detach", "identity")
+_UNDEFINED = {
+    ("ln", "half"): "no uniform rule for the norm scale is implemented; use 'ln:detach'",
+    ("act", "half"): "an activation is not a product; use 'act:identity'",
+    ("act", "detach"): "an activation is not a product; use 'act:identity'",
+    ("attn_qk", "detach"): "QK^T is symmetric, with no factor to detach; use 'attn_av:detach'",
+    ("attn_out", "half"): "the Half-rule on gated attention outputs is not implemented; "
+    "use 'attn_out:detach'",
+}
+ALL_RULES: tuple[LRPRule, ...] = tuple(
+    f"{site}:{effect}" for site, effects in _CELLS.items() for effect in effects
+)
+DEFAULT_RULES: tuple[LRPRule, ...] = (
+    "ln:detach",
+    "attn_av:detach",
+    "attn_out:detach",
+    "mlp:half",
+    "routing:half",
+    "expert_mlp:half",
+    "shared_expert_out:half",
+    "shared_expert_mlp:half",
+    "act:identity",
+)
+_HALF_PRODUCTS: tuple[str, ...] = ("mlp", "routing", "expert_mlp", "shared_expert_out")
+_HALF_PRODUCTS = tuple(f"{site}:half" for site in (*_HALF_PRODUCTS, "shared_expert_mlp"))
+_DETACH_PRODUCTS: tuple[str, ...] = ("mlp", "routing", "expert_mlp", "shared_expert_out")
+_DETACH_PRODUCTS = tuple(
+    f"{site}:detach" for site in (*_DETACH_PRODUCTS, "shared_expert_mlp", "attn_out")
+)
 # The lrp.md presets fit any model, so a rule of theirs that finds nothing is not warned about.
 _PRESETS: tuple[frozenset[LRPRule], ...] = (
     frozenset(DEFAULT_RULES),
-    frozenset({"ln", "identity", "half"}),
-    frozenset({"ln", "attn_half", "half", "identity"}),
-    frozenset({"ln", "ah", "gate", "identity"}),
+    frozenset({"ln:detach", "act:identity", *_HALF_PRODUCTS}),
+    frozenset({"ln:detach", "attn_qk:half", "attn_av:half", "act:identity", *_HALF_PRODUCTS}),
+    frozenset({"ln:detach", "attn_av:detach", "act:identity", *_DETACH_PRODUCTS}),
 )
 # What each rule acts on, for messages.
-_TARGETS: dict[LRPRule, str] = {
+_SITE_TARGETS: dict[str, str] = {
     "ln": "normalization layers",
-    "ah": "attention layers",
-    "attn_half": "attention layers",
-    "half": "gated products (gated MLPs, MoE experts, gated attention outputs)",
-    "gate": "gated products (gated MLPs, MoE experts, gated attention outputs)",
-    "identity": "elementwise activations",
+    "act": "elementwise activations",
+    "mlp": "gated MLPs",
+    "attn_qk": "attention layers",
+    "attn_av": "attention layers",
+    "attn_out": "gated attention outputs",
+    "routing": "MoE routing products",
+    "expert_mlp": "MoE expert MLPs",
+    "shared_expert_out": "shared-expert output gates",
+    "shared_expert_mlp": "shared-expert MLPs",
 }
+_TARGETS: dict[LRPRule, str] = {rule: _SITE_TARGETS[rule.split(":")[0]] for rule in ALL_RULES}
 Scale = Union[float, torch.Tensor]
 
 
@@ -109,6 +152,8 @@ class LRPConfigError(LRPError, ValueError):
 
 class LRPUnsupportedError(LRPError, NotImplementedError):
     """A requested rule meets a component it cannot cover; the message names the rules to drop."""
+
+    cells: tuple[str, ...] = ()  # Which rules failed, when they installed as one unit.
 
 
 class LRPRuntimeError(LRPError, RuntimeError):
@@ -138,18 +183,19 @@ _BLOCKS = (BlockBridge, T5BlockBridge)
 _BLOCK_PARTS = (AttentionBridge, MLPBridge, MoEBridge, NormalizationBridge, LinearBridge)
 # Components whose one elementwise activation sits outside any product.
 _ACTIVATION_COMPONENTS = (BertPoolerBridge, VisionProjectionBridge)
-# Gradient scales at rebuilt attention's products (scores, z = o.hook_in) and at HF-run
-# attention's projection outputs (q, k, v).
-_ATTENTION_SCALES = {
-    "ah": {"scores": 0.0, "q": 0.0, "k": 0.0},
-    "attn_half": {"scores": 0.5, "z": 0.5, "q": 0.25, "k": 0.25, "v": 0.5},
+# Per-rule gradient-scale factors at rebuilt attention's products (scores, z = o.hook_in)
+# and at HF-run attention's projection outputs (q, k, v); selected rules multiply.
+_ATTENTION_SCALES: dict[LRPRule, dict[str, float]] = {
+    "attn_qk:half": {"scores": 0.5, "q": 0.5, "k": 0.5},
+    "attn_av:half": {"z": 0.5, "q": 0.5, "k": 0.5, "v": 0.5},
+    "attn_av:detach": {"scores": 0.0, "q": 0.0, "k": 0.0},
 }
-_DROP_ACTIVATION_RULES = "Use rules without 'half', 'gate' and 'identity'."
+_DROP_ACTIVATION_RULES = (
+    "Use rules without 'routing', 'expert_mlp', 'shared_expert', 'mlp' and 'act:identity'."
+)
 _BYPASS_HINTS = {
-    "ah": " This attention does not use hook_attn_scores inside its computation.",
-    "attn_half": " This attention does not use hook_attn_scores and o inside its computation.",
-    "ln": " Forward hooks that edit hook_scale or hook_normalized are not supported.",
-    "identity": " Compatibility mode with processed weights calls the activation as a "
+    "ln:detach": " Forward hooks that edit hook_scale or hook_normalized are not supported.",
+    "act:identity": " Compatibility mode with processed weights calls the activation as a "
     "function; use enable_compatibility_mode(no_processing=True) or a raw bridge.",
 }
 _ACTIVE: set[int] = set()
@@ -304,6 +350,7 @@ class _Installer:
     def __init__(self, rules: Collection[LRPRule]):
         self.handles: list[torch.utils.hooks.RemovableHandle] = []
         self.sites: dict[LRPRule, list[str]] = {rule: [] for rule in rules}
+        self.shared_experts: set[int] = set()  # ids of MoE blocks' shared_expert components
         self.fired: set[int] = set()
         self.required: dict[tuple[int, str], set[int]] = {}
         # (module id, slot) -> (role, keys): one hook per module and slot ("out" or an input
@@ -338,14 +385,19 @@ class _Installer:
                 input_needs_grad = _needs_grad(x)
                 self.fired.difference_update(required)
 
-            def check(_: nn.Module, __: Any, y: Any) -> None:
+            hint = _BYPASS_HINTS.get(rule) or (
+                " This attention does not use hook_attn_scores (or o) inside its computation."
+                if rule.startswith("attn")
+                else f" Use rules without {rule!r}."
+            )
+
+            def check(_: nn.Module, __: Any, y: Any, hint: str = hint) -> None:
                 # A frozen input with trainable parameters still needs the rules.
                 cut = input_needs_grad and not _needs_grad(y)
                 if cut or (_needs_grad(y) and not required <= self.fired):
                     raise LRPRuntimeError(
                         f"The {rule!r} LRP rule did not run in {name} on this forward path, "
-                        "so its gradients would be wrong."
-                        + _BYPASS_HINTS.get(rule, f" Use rules without {rule!r}.")
+                        "so its gradients would be wrong." + hint
                     )
 
             self.hook(owner.hook_in, reset)
@@ -386,10 +438,10 @@ class _Installer:
         if not type(hf_norm).__name__.endswith("Norm"):
             raise LRPUnsupportedError(
                 f"LN-rule on {_name(norm)}: {type(hf_norm).__name__} is not a known norm "
-                "class. Use rules without 'ln'."
+                "class. Use rules without 'ln:detach'."
             )
-        self.sites["ln"].append(_name(norm))
-        key, _ = self.site(norm, "ln", norm.hook_scale, ("ln",))
+        self.sites["ln:detach"].append(_name(norm))
+        key, _ = self.site(norm, "ln:detach", norm.hook_scale, ("ln",))
 
         def scale_hook(_: nn.Module, __: Any, scale: torch.Tensor) -> Optional[torch.Tensor]:
             # Mirrors NormalizationBridge.forward: the native path returns HF's output (the
@@ -425,7 +477,7 @@ class _Installer:
             if not args:
                 raise LRPRuntimeError(
                     f"{name}: the HF norm was called with keyword arguments, so the LN-rule "
-                    "cannot read its input. Use rules without 'ln'."
+                    "cannot read its input. Use rules without 'ln:detach'."
                 )
             self.mark(hf_norm)
             if not _needs_grad(args[0]):
@@ -434,21 +486,37 @@ class _Installer:
 
         self.hook(hf_norm, module_hook)
 
-    def attention(self, attn: nn.Module, rule: LRPRule) -> None:
+    def attention(self, attn: nn.Module, cells: list[LRPRule]) -> None:
         if not isinstance(attn, AttentionBridge):
             return
-        name, scales = _name(attn), _ATTENTION_SCALES[rule]
-        self.sites[rule].append(name)
+        name = _name(attn)
+        if "attn_out:detach" in cells:
+            attn_gate = attn._modules.get("gate")
+            if attn_gate is not None:
+                self.sites["attn_out:detach"].append(name)
+                self.scale_grad_at(attn, "attn_out:detach", attn_gate, 0.0)
+        products = [cell for cell in cells if cell in _ATTENTION_SCALES]
+        if not products:
+            return
+        # The product rules share the attention's scale points, so they install as one unit.
+        rule = "+".join(products)
+        scales: dict[str, float] = {}
+        for cell in products:
+            for key, factor in _ATTENTION_SCALES[cell].items():
+                scales[key] = scales.get(key, 1.0) * factor
+        for cell in products:
+            self.sites[cell].append(name)
         pattern_seam = getattr(attn.original_component, "accepts_pattern_fn", False)
         if type(attn).forward is not AttentionBridge.forward and not pattern_seam:
             # Bridges that rebuild attention softmax the scores returned by hook_attn_scores
             # and feed pattern @ V into o; scaling at these product outputs keeps every
             # cached attention gradient an LRP gradient.
-            self.scale_grad_at(attn, rule, attn.hook_attn_scores, scales["scores"])
+            if "scores" in scales:
+                self.scale_grad_at(attn, rule, attn.hook_attn_scores, scales["scores"])
             if "z" in scales:
                 self.scale_grad_at(attn, rule, attn.o.hook_in, scales["z"])
             return
-        if pattern_seam and rule == "ah":
+        if pattern_seam and products == ["attn_av:detach"]:
             self.scale_grad_at(attn, rule, attn.hook_pattern, 0.0)
             return
         # Otherwise HF computes the pattern itself (the bridge fires hook_pattern afterwards).
@@ -457,11 +525,13 @@ class _Installer:
         # hook_out, so cached hook_q/k/v gradients are the scaled ones.
         projections = [attn._modules.get(key) for key in ("q", "k", "v")]
         if any(p is None for p in projections) or len({id(p) for p in projections}) < 3:
-            raise LRPUnsupportedError(
+            error = LRPUnsupportedError(
                 f"{rule!r} on {name}: this attention runs inside HF and has no separate q, k "
                 "and v projections to scale the gradient at (fused QKV, shared K/V, or K/V "
                 f"reused from another layer). Use rules without {rule!r}."
             )
+            error.cells = tuple(products)
+            raise error
         keys = {
             role: self.scale_grad_at(attn, rule, proj, scales[role])
             for role, proj in zip("qkv", projections)
@@ -487,35 +557,50 @@ class _Installer:
         self.hook(attn.hook_out, reuse_cache)  # Prepended: runs before the check.
 
     def products(self, module: nn.Module, rule: LRPRule) -> None:
-        """Products of two activations: the Half-rule halves the gradient into the product,
-        constant gates (CP-LRP) zero the gradient into the gating factor."""
-        half = rule == "half"
+        """Products of two activations: ``:half`` halves the gradient into the product,
+        ``:detach`` (CP-LRP's constant gates) zeroes the gradient into the modulating factor."""
+        kind, effect = rule.split(":")
+        half = effect == "half"
+        if not isinstance(module, GeneralizedComponent):
+            return
         # (site, scale, input argument or None for the output)
         sites: list[tuple[nn.Module, float, Optional[int]]] = []
-        attn_gate = module._modules.get("gate") if isinstance(module, AttentionBridge) else None
-        experts = _experts(module, rule)
-        gate, out = _gate_and_out(module)
-        if attn_gate is not None and not half:
-            sites = [(attn_gate, 0.0, None)]
-        elif isinstance(module, MoEBridge) and experts is not None:
-            hf: Any = module.original_component
-            hf_experts, shared_gate = _unwrap(experts), hf._modules.get("shared_expert_gate")
-            if half:
-                # Router product sum_k w_k E_k(x): halve at the experts output (both factors).
-                # act(gate) * up in each expert: both factors reach x linearly, so halving at
-                # the experts' own copy of x gives LXT's activation gradients (not its
-                # gate_up_proj parameter gradients, which do not cross x).
-                sites = [(getattr(experts, "hook_out", experts), 0.5, None), (hf_experts, 0.5, 0)]
-                if shared_gate is not None:  # sigmoid(gate(x)) * shared_expert(x), Qwen2-MoE.
-                    sites += [(hf._modules["shared_expert"], 0.5, None), (shared_gate, 0.5, None)]
-            else:  # Constant routing weights (top_k_weights) and expert gates.
-                sites = [(hf_experts, 0.0, 2), (self.activation(module, rule), 0.0, None)]
-                sites += [(shared_gate, 0.0, None)] if shared_gate is not None else []
-        elif isinstance(module, GeneralizedComponent) and gate is not None and out is not None:
+        if kind in ("mlp", "shared_expert_mlp"):
+            gate, out = _gate_and_out(module)
+            shared = id(module) in self.shared_experts
+            if gate is None or out is None or shared != (kind == "shared_expert_mlp"):
+                return
             sites = [
                 (out.hook_in, 0.5, None) if half else (self.activation(module, rule), 0.0, None)
             ]
-        if not sites or not isinstance(module, GeneralizedComponent):
+        else:
+            experts = _experts(module, rule)
+            if not isinstance(module, MoEBridge) or experts is None:
+                return
+            hf: Any = module.original_component
+            hf_experts, shared_gate = _unwrap(experts), hf._modules.get("shared_expert_gate")
+            if kind == "routing":
+                # Router product sum_k w_k E_k(x): halve at the experts output (both
+                # factors), or detach the routing weights (top_k_weights).
+                sites = (
+                    [(getattr(experts, "hook_out", experts), 0.5, None)]
+                    if half
+                    else [(hf_experts, 0.0, 2)]
+                )
+            elif kind == "expert_mlp":
+                # act(gate) * up in each expert: both factors reach x linearly, so halving at
+                # the experts' own copy of x gives LXT's activation gradients (not its
+                # gate_up_proj parameter gradients, which do not cross x).
+                sites = (
+                    [(hf_experts, 0.5, 0)] if half else [(self.activation(module, rule), 0.0, None)]
+                )
+            elif shared_gate is not None:  # sigmoid(gate(x)) * shared_expert(x), Qwen2-MoE.
+                sites = (
+                    [(hf._modules["shared_expert"], 0.5, None), (shared_gate, 0.5, None)]
+                    if half
+                    else [(shared_gate, 0.0, None)]
+                )
+        if not sites:
             return
         self.sites[rule].append(_name(module))
         for site, scale, argument in sites:
@@ -554,20 +639,27 @@ class _Installer:
         return act
 
     def identity(self, module: nn.Module) -> None:
-        owner = _activation_owner(module, "identity")
+        owner = _activation_owner(module, "act:identity")
         if owner is None or not isinstance(module, GeneralizedComponent):
             return
-        gated = _gate_and_out(module)[0] is not None or _experts(module, "identity") is not None
-        if "gate" in self.sites and gated:
-            return  # The gate rule holds this activation's input constant.
-        act = self.activation(module, "identity")
+        experts = _experts(module, "act:identity")
+        if experts is not None:
+            detach = "expert_mlp:detach"
+        elif id(module) in self.shared_experts:
+            detach = "shared_expert_mlp:detach"
+        else:
+            detach = "mlp:detach"
+        gated = _gate_and_out(module)[0] is not None or experts is not None
+        if detach in self.sites and gated:
+            return  # That detach rule holds this activation's input constant.
+        act = self.activation(module, "act:identity")
         if not (isinstance(act, _TORCH_ACTIVATIONS) or type(act).__name__ in _HF_ACTIVATIONS):
             raise LRPUnsupportedError(
                 f"Identity-rule on {_name(module)}: {type(act).__name__} is not a known "
-                "elementwise activation with f(0) = 0. Use rules without 'identity'."
+                "elementwise activation with f(0) = 0. Use rules without 'act:identity'."
             )
-        self.sites["identity"].append(_name(module))
-        _, new = self.site(module, "identity", act, ("identity",))
+        self.sites["act:identity"].append(_name(module))
+        _, new = self.site(module, "act:identity", act, ("identity",))
 
         # A second hook on a shared module gets the same x, y / x and gradient: idempotent.
         def act_hook(_: nn.Module, args: Any, y: torch.Tensor) -> Optional[torch.Tensor]:
@@ -600,9 +692,9 @@ class _Installer:
                 or loss is not None
             ):
                 raise LRPRuntimeError(
-                    f"The 'identity' LRP rule cannot reach the {what} on this call: call the "
-                    "bridge (not original_model with labels or return_dict=False) and compute "
-                    "any loss from the logits, or use rules without 'identity'."
+                    f"The 'act:identity' LRP rule cannot reach the {what} on this call: call "
+                    "the bridge (not original_model with labels or return_dict=False) and "
+                    "compute any loss from the logits, or use rules without 'act:identity'."
                 )
             return _Rewire.apply(y.detach(), z, _ratio(y, z))
 
@@ -622,17 +714,19 @@ class _Installer:
                     lambda _, args: (rewire(args[0]), *args[1:]), prepend=True
                 )
             )
-        self.sites["identity"].append(what)
+        self.sites["act:identity"].append(what)
 
     def uncovered(self, model: TransformerBridge) -> None:
         """Apply the LN-rule to plain HF norms; raise if another norm or activation runs."""
-        acts = {"half", "gate", "identity"} & set(self.sites)
+        # Norm and attention rules never claim stray activations; every other rule does.
+        no_acts = ("ln", "attn_qk", "attn_av", "attn_out")
+        acts = {rule for rule in self.sites if rule.split(":")[0] not in no_acts}
         # Activations of covered MLPs are known; any other one sits in an uncovered product.
         owners = [_activation_owner(m, "") for m in model.modules()] if acts else []
         known = {id(_activation(owner)) for owner in owners if owner is not None}
         mlm_head, ln_final = model._modules.get("mlm_head"), model._modules.get("ln_final")
         if mlm_head is not None and ln_final is not None:
-            if "identity" in self.sites:
+            if "act:identity" in self.sites:
                 self.between(mlm_head, ln_final, "MLM head activation", output=False)
             for parent in model.original_model.modules():
                 if any(child in (mlm_head, _unwrap(mlm_head)) for child in parent.children()):
@@ -644,13 +738,13 @@ class _Installer:
                 continue
             kind, eps, label = type(module).__name__, _eps(module), _name(module, module_name)
             plain_rms = kind.endswith("RMSNorm") and not isinstance(module, nn.RMSNorm)
-            if "ln" in self.sites and eps is not None and (plain_rms or kind == "LayerNorm"):
+            if "ln:detach" in self.sites and eps is not None and (plain_rms or kind == "LayerNorm"):
                 bias = getattr(module, "bias", None) if kind == "LayerNorm" else None
                 self.norm_hook(label, module, bias, kind == "LayerNorm", eps, -1)
-                self.sites["ln"].append(label)
+                self.sites["ln:detach"].append(label)
                 continue
-            if "Norm" in kind and "ln" in self.sites:
-                remedy = "Use rules without 'ln'."
+            if "Norm" in kind and "ln:detach" in self.sites:
+                remedy = "Use rules without 'ln:detach'."
             elif _is_activation(module) and acts and id(module) not in known:
                 remedy = _DROP_ACTIVATION_RULES
             else:
@@ -681,22 +775,39 @@ def _install(
 ) -> None:
     """Install every requested rule on ``model``; ``record`` absorbs each component's
     ``LRPUnsupportedError`` instead of letting it propagate (the coverage survey)."""
+    inst.shared_experts = {
+        id(child)
+        for module in model.modules()
+        if isinstance(module, MoEBridge)
+        for child in (
+            module._modules.get("shared_expert"),
+            _unwrap(module)._modules.get("shared_expert"),
+        )
+        if child is not None
+    }
+    attention = [rule for rule in requested if rule.split(":")[0].startswith("attn")]
     for module in model.modules():
         for rule in requested:
             try:
-                if rule == "ln":
+                if rule == "ln:detach":
                     inst.ln(module)
-                elif rule == "identity":
+                elif rule == "act:identity":
                     inst.identity(module)
-                elif rule in _ATTENTION_SCALES:
-                    inst.attention(module, rule)
-                else:
+                elif rule not in attention:
                     inst.products(module, rule)
             except LRPUnsupportedError as error:
                 if record is None:
                     raise
                 record(rule, module, error)
-    if "identity" in requested and softcap_enabled(
+        if attention:
+            try:
+                inst.attention(module, attention)
+            except LRPUnsupportedError as error:
+                if record is None:
+                    raise
+                for rule in error.cells or attention:
+                    record(rule, module, error)
+    if "act:identity" in requested and softcap_enabled(
         getattr(model.cfg, "output_logits_soft_cap", None)
     ):
         # An extension: RelP and AttnLRP prescribe no rule for the softcap.
@@ -715,18 +826,26 @@ def _unsupported(model: nn.Module, rules: Collection[LRPRule]) -> list[tuple[str
     names the rules to drop."""
     found: list[tuple[str, str, str]] = []
     requested = set(rules)
-    mixer = "token mixer: use rules without 'ah', 'attn_half', 'half' or 'gate'"
+    # The LN-rule and the Identity-rule act outside token mixers and gated attention outputs.
+    beyond_ln_act = {rule.split(":")[0] for rule in requested} - {"ln", "act"}
+    mixer = "token mixer: use rules without the attention, MLP and MoE rules"
     for module_name, module in model.named_modules():
         name, kind = _name(module, module_name), type(module).__name__
         if isinstance(module, (OpaqueBlockBridge, AltUpBlockBridge)):
             found.append((name, kind, "not supported"))
-        elif isinstance(module, GatedRMSNormBridge) and {"ln", "half", "gate"} & requested:
-            found.append((name, kind, "gated norm: use rules without 'ln', 'half' or 'gate'"))
+        elif isinstance(module, GatedRMSNormBridge) and "ln:detach" in requested:
+            found.append((name, kind, "gated norm: use rules without 'ln:detach'"))
         elif isinstance(module, AttentionBridge) and _gated_attention(module):
             q_gate = getattr(module.config, "gated_q_proj", False)
-            if {"half", "attn_half"} & requested or (q_gate and "gate" in requested):
-                found.append((name, kind, "gated output: use rules without 'half' or 'attn_half'"))
-        elif isinstance(module, _BLOCKS) and {"ah", "attn_half", "half", "gate"} & requested:
+            if {"attn_qk:half", "attn_av:half"} & requested:
+                found.append(
+                    (name, kind, "gated output: use rules without 'attn_qk:half' or 'attn_av:half'")
+                )
+            elif q_gate and "attn_out:detach" in requested:
+                found.append(
+                    (name, kind, "gated q projection: use rules without 'attn_out:detach'")
+                )
+        elif isinstance(module, _BLOCKS) and beyond_ln_act:
             # Token mixers other than attention: SSM, linear attention, gated convolution.
             found += [
                 (_name(child, f"{module_name}.{key}"), type(child).__name__, mixer)
@@ -737,7 +856,7 @@ def _unsupported(model: nn.Module, rules: Collection[LRPRule]) -> list[tuple[str
 
 
 def _validated(rules: Optional[Collection[LRPRule]]) -> list[LRPRule]:
-    """The requested rules without duplicates; raises ``LRPConfigError`` for an invalid set."""
+    """The expanded ``site:effect`` rules; raises ``LRPConfigError`` for an invalid set."""
     if isinstance(rules, str):
         raise LRPConfigError(
             f"rules must be a collection of rule names, not the string {rules!r}; "
@@ -746,20 +865,48 @@ def _validated(rules: Optional[Collection[LRPRule]]) -> list[LRPRule]:
     requested: list[LRPRule] = list(dict.fromkeys(DEFAULT_RULES if rules is None else rules))
     if not requested:
         raise LRPConfigError(
-            f"rules must be a nonempty subset of {ALL_RULES}; pass None for the default "
-            f"{DEFAULT_RULES}."
+            f"rules must be a nonempty collection of 'site:effect' rules from {ALL_RULES}; "
+            f"pass None for the default {DEFAULT_RULES}."
         )
-    unknown = [rule for rule in requested if rule not in ALL_RULES]
-    if unknown:
-        raise LRPConfigError(f"rules must be a nonempty subset of {ALL_RULES}; unknown: {unknown}.")
-    for pair in _EXCLUSIVE:
-        if pair <= set(requested):
-            first, second = (rule for rule in ALL_RULES if rule in pair)
+    source: dict[LRPRule, LRPRule] = {}  # expanded rule -> the request that selected it
+    cell_of: dict[str, LRPRule] = {}  # site -> expanded rule, to catch two effects on a site
+    for rule in requested:
+        prefix, colon, effect = str(rule).partition(":")
+        matched = [site for site in _CELLS if site == prefix or site.startswith(prefix + "_")]
+        if not colon or not matched or effect not in _EFFECTS:
             raise LRPConfigError(
-                f"{first!r} and {second!r} rewrite the same {_TARGETS[first]}: use rules "
-                f"without both, keeping {first!r} or {second!r}."
+                f"unknown rule {rule!r}: a rule is 'site:effect' with a site (or a site "
+                f"prefix) from {tuple(_CELLS)} and an effect from {_EFFECTS}."
             )
-    return requested
+        expanded = [f"{site}:{effect}" for site in matched if effect in _CELLS[site]]
+        if not expanded:
+            reasons = [
+                _UNDEFINED.get((site, effect), f"'{site}' defines only {_CELLS[site]}")
+                for site in matched
+            ]
+            raise LRPConfigError(
+                f"{rule!r} selects no rule: " + "; ".join(dict.fromkeys(reasons)) + "."
+            )
+        for cell in expanded:
+            if cell in source:
+                raise LRPConfigError(
+                    f"{rule!r} and {source[cell]!r} both select {cell!r}; drop one."
+                )
+            site = cell.split(":")[0]
+            other = cell_of.get(site)
+            if other is not None:
+                raise LRPConfigError(
+                    f"{source[other]!r} and {rule!r} give the {_TARGETS[cell]} two effects "
+                    f"({other!r} and {cell!r}); keep one."
+                )
+            source[cell] = rule
+            cell_of[site] = cell
+    if "attn_av:detach" in source and "attn_qk:half" in source:
+        raise LRPConfigError(
+            "'attn_av:detach' detaches the pattern, which leaves no gradient through QK^T, "
+            "so 'attn_qk:half' would have no effect; drop one of the two."
+        )
+    return list(source)
 
 
 def compress_keys(keys: Collection[str]) -> str:
@@ -813,10 +960,11 @@ class LRPCoverage:
     def __str__(self) -> str:
         """One line per rule: site counts, plus the unsupported components and one reason."""
         lines = []
+        width = max(map(len, self.applied), default=0)
         for rule in self.applied:
             good, bad = self.applied[rule], self.unsupported[rule]
             counts = [f"applied {len(good)}"] * bool(good) + [f"unsupported {len(bad)}"] * bool(bad)
-            line = f"{rule:10s} {', '.join(counts) if counts else 'nothing to act on'}"
+            line = f"{rule:{width}s} {', '.join(counts) if counts else 'nothing to act on'}"
             if bad:
                 line += f"   {compress_keys(list(bad))}: {next(iter(bad.values()))}"
             lines.append(line)
@@ -852,17 +1000,17 @@ def lrp_coverage(
     Args:
         model: The ``TransformerBridge`` to survey.
         rules: A rule set, surveyed together exactly as ``lrp_rules`` would apply it (so
-            ``"gate"`` absorbs the gated activations that ``"identity"`` would otherwise
-            claim). ``None`` surveys every rule separately, so the mutually exclusive
-            rules can be compared side by side.
+            ``"mlp:detach"`` absorbs the gated activations that ``"act:identity"`` would
+            otherwise claim). ``None`` surveys every rule separately, so the effects of
+            one site can be compared side by side.
 
     Returns:
         The per-rule coverage; ``print`` it for a summary, ``.detail()`` for every
         component, ``.ok`` for whether ``lrp_rules`` with the same rules would install.
 
     Raises:
-        LRPConfigError: ``rules`` is given and empty, unknown, mutually exclusive, or a
-            string instead of a collection.
+        LRPConfigError: ``rules`` is given and empty, unknown, conflicting, or a string
+            instead of a collection.
     """
     groups = [[rule] for rule in ALL_RULES] if rules is None else [_validated(rules)]
     applied: dict[LRPRule, list[str]] = {}
@@ -904,7 +1052,7 @@ def _warn(
     requested: list[LRPRule],
     sites: dict[LRPRule, list[str]],
 ) -> None:
-    """Warn about rules of a custom set that found nothing, and about float16 under 'ln'."""
+    """Warn about rules of a custom set that found nothing, and float16 under 'ln:detach'."""
     # Point the warnings at the caller's with statement.
     frame, stacklevel = sys._getframe(), 1
     while frame.f_back is not None and _internal(frame):
@@ -918,7 +1066,7 @@ def _warn(
                     LRPWarning,
                     stacklevel=stacklevel,
                 )
-    if "ln" in requested and any(p.dtype == torch.float16 for p in model.parameters()):
+    if "ln:detach" in requested and any(p.dtype == torch.float16 for p in model.parameters()):
         warnings.warn(
             "The LN-rule adds a gradient correction that can overflow in float16 where the "
             "plain gradient does not; use bfloat16, float32 or float64 for relevance.",
@@ -938,16 +1086,18 @@ def lrp_rules(
 
     Args:
         model: The ``TransformerBridge`` to explain.
-        rules: ``"ln"``; ``"ah"`` or ``"attn_half"`` for attention; ``"half"`` or ``"gate"`` for
-            products; ``"identity"``. ``None`` means ``["ln", "ah", "half", "identity"]``. A rule
-            whose operation the model lacks has an empty site list; every component that has
-            it gets the rule or raises.
+        rules: ``site:effect`` rules, or site prefixes that select every rule under them
+            (``"attn:half"``, ``"shared_expert:half"``). Sites: ``ln``, ``act``, ``mlp``,
+            ``attn_qk``, ``attn_av``, ``attn_out``, ``routing``, ``expert_mlp``,
+            ``shared_expert_out``, ``shared_expert_mlp``; effects: ``half``, ``detach``,
+            ``identity``. ``None`` means the default set. A rule whose operation the model
+            lacks has an empty site list; every component that has it gets the rule or raises.
 
     Yields:
         A mapping from each rule to the components it was installed on.
 
     Raises:
-        LRPConfigError: Empty, unknown or mutually exclusive rules, a string instead of a
+        LRPConfigError: Empty, unknown or conflicting rules, a string instead of a
             collection, or a module in training mode (a ``ValueError``).
         LRPUnsupportedError: A rule meets a component it does not support; the message names
             the rules to drop (a ``NotImplementedError``).

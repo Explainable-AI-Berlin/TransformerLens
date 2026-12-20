@@ -174,7 +174,12 @@ _MODELS: dict[str, tuple[str, Callable[[], Any]]] = {
 }
 
 
-_ATTN_LRP: list[LRPRule] = ["ln", "attn_half", "half", "identity"]
+_ATTN_LRP: list[LRPRule] = ["ln:detach", "attn:half", "mlp:half", "routing:half"]
+_ATTN_LRP += ["expert_mlp:half", "shared_expert:half", "act:identity"]
+_CP_LRP: list[LRPRule] = ["ln:detach", "attn_av:detach", "attn_out:detach", "mlp:detach"]
+_CP_LRP += ["routing:detach", "expert_mlp:detach", "shared_expert:detach", "act:identity"]
+_MOE_HALF: list[LRPRule] = ["mlp:half", "routing:half", "expert_mlp:half"]
+_MOE_HALF += ["shared_expert:half", "act:identity"]
 
 
 def _bridge(
@@ -281,7 +286,7 @@ def test_forward_is_bit_identical(arch: str, compat: Optional[str], dtype: torch
     # Processed gated MLPs call the activation as a function (see the bypass test).
     rules: Optional[tuple[LRPRule, ...]] = None
     if compat == "processed" and arch == "llama":
-        rules = ("ln", "ah", "half")
+        rules = ("ln:detach", "attn_av:detach", "mlp:half")
     tokens = _tokens()
     plain = model(tokens)
     plain_grad = torch.autograd.grad(plain[0, -1, 3], model.embed.weight)[0]
@@ -368,7 +373,7 @@ def test_ln_rule_matches_detached_scale(arch: str, compat: Optional[str]) -> Non
             if isinstance(module, NormalizationBridge):
                 for param in module.parameters():
                     param.add_(0.3 * torch.randn_like(param))
-    _, grad, _ = _input_grad(model, ["ln"])
+    _, grad, _ = _input_grad(model, ["ln:detach"])
     oracle_hooks = _norm_scale_detached(model)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
@@ -382,7 +387,7 @@ def test_ln_rule_matches_detached_scale(arch: str, compat: Optional[str]) -> Non
 def test_ah_rule_matches_detached_softmax(arch: str, monkeypatch: pytest.MonkeyPatch) -> None:
     # Eager HF attention, so the oracle's softmax patch reaches it (SDPA fuses the softmax).
     model = _bridge(arch, _attn_implementation="eager")
-    _, grad, _ = _input_grad(model, ["ah"])
+    _, grad, _ = _input_grad(model, ["attn_av:detach"])
     softmax = torch.nn.functional.softmax
     monkeypatch.setattr(torch.nn.functional, "softmax", lambda *a, **k: softmax(*a, **k).detach())
     _, oracle, _ = _input_grad(model, "plain")
@@ -392,7 +397,7 @@ def test_ah_rule_matches_detached_softmax(arch: str, monkeypatch: pytest.MonkeyP
 @pytest.mark.parametrize("arch", ["llama", "phi3"])
 def test_half_rule_matches_half_detached_product(arch: str) -> None:
     model = _bridge(arch)
-    _, grad, _ = _input_grad(model, ["half"])
+    _, grad, _ = _input_grad(model, ["mlp:half"])
     half = lambda t, hook: 0.5 * t + 0.5 * t.detach()
     hooks = tuple((f"blocks.{i}.mlp.hook_post", half) for i in range(2))
     _, oracle, _ = _input_grad(model, "plain", fwd_hooks=hooks)
@@ -439,7 +444,7 @@ def test_attn_half_rule_matches_uniform_rule_on_hf_attention(
     arch: str, module: str, overrides: dict, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     overrides = {**overrides, "_attn_implementation": "eager"}
-    _, grad, _ = _input_grad(_bridge(arch, **overrides), ["attn_half"])
+    _, grad, _ = _input_grad(_bridge(arch, **overrides), ["attn:half"])
     modeling: Any = getattr(getattr(transformers.models, module), f"modeling_{module}")
     attention: Callable[..., Any] = modeling.eager_attention_forward
 
@@ -451,6 +456,33 @@ def test_attn_half_rule_matches_uniform_rule_on_hf_attention(
     oracle = _hf_input_grad(_hf_twin(arch, **overrides))
     # HF RMSNorm computes in float32 even for a float64 model.
     torch.testing.assert_close(grad, oracle, rtol=1e-6, atol=1e-8)
+
+
+@pytest.mark.parametrize(
+    "rules, divisions",
+    [
+        (["attn_qk:half"], (2, 2, 1)),
+        (["attn_av:half"], (2, 2, 2)),
+        (["attn:half"], (4, 4, 2)),
+    ],
+)
+def test_attention_sub_rules_on_hf_attention(
+    rules: list, divisions: tuple, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # OPT runs attention inside HF: q and k feed only the logits and v only pattern @ V,
+    # so each sub-rule is a gradient division at the projections.
+    _, grad, _ = _input_grad(_bridge("opt", _attn_implementation="eager"), rules)
+    modeling: Any = transformers.models.opt.modeling_opt
+    attention: Callable[..., Any] = modeling.eager_attention_forward
+    dq, dk, dv = divisions
+
+    def scaled(mod: Any, q: Any, k: Any, v: Any, *args: Any, **kwargs: Any) -> Any:
+        q, k, v = _divide_gradient(q, dq), _divide_gradient(k, dk), _divide_gradient(v, dv)
+        return attention(mod, q, k, v, *args, **kwargs)
+
+    monkeypatch.setattr(modeling, "eager_attention_forward", scaled)
+    oracle = _hf_input_grad(_hf_twin("opt", _attn_implementation="eager"))
+    torch.testing.assert_close(grad, oracle, rtol=1e-9, atol=1e-11)
 
 
 def _lxt_experts_forward(self: Any, hidden_states: Any, top_k_index: Any, weights: Any) -> Any:
@@ -502,7 +534,7 @@ def _lxt_moe_twin(arch: str, **kwargs: Any) -> nn.Module:
 def test_moe_rules_match_lxt_style_experts(arch: str) -> None:
     # The bridge runs HF's grouped-matmul experts; the oracle the eager loop.
     model = _bridge(arch, dtype=torch.float32)
-    _, grad, _ = _input_grad(model, ["half", "identity"])
+    _, grad, _ = _input_grad(model, _MOE_HALF)
     _, plain, _ = _input_grad(model, "plain")
     twin = _lxt_moe_twin(arch, dtype=torch.float32)
     oracle = _hf_input_grad(twin)
@@ -518,7 +550,7 @@ def test_moe_hook_point_gradients_match_lxt_style_products() -> None:
     cached: dict[str, torch.Tensor] = {}
     keep = lambda g, hook: cached.update({hook.name.split(".")[-2]: g})
     with model.hooks(bwd_hooks=[(f"blocks.0.mlp.{p}.hook_out", keep) for p in points]):
-        _input_grad(model, ["half", "identity"])
+        _input_grad(model, _MOE_HALF)
     twin: Any = _lxt_moe_twin("qwen2_moe")
     block, outputs = twin.model.layers[0].mlp, {}
     for point in points:
@@ -531,17 +563,52 @@ def test_moe_hook_point_gradients_match_lxt_style_products() -> None:
         torch.testing.assert_close(cached[point], grad.reshape(cached[point].shape), msg=point)
 
 
+def test_moe_sub_rules_detach_their_own_factor() -> None:
+    # Each :detach cuts the gradient into exactly its product's modulating branch: the
+    # router under 'routing:detach', the experts' gate rows under 'expert_mlp:detach',
+    # the shared expert's gate projection under 'shared_expert_out:detach'.
+    model = _bridge("qwen2_moe", dtype=torch.float32)
+    hf_block: Any = model.blocks[0].mlp.original_component
+    router = next(hf_block.gate.parameters())
+    shared_gate = next(hf_block.shared_expert_gate.parameters())
+    hf_experts = getattr(hf_block.experts, "original_component", hf_block.experts)
+    gate_up = hf_experts.gate_up_proj
+    inter = gate_up.shape[1] // 2
+
+    def grad(rules: list, param: torch.Tensor) -> Optional[torch.Tensor]:
+        with lrp_rules(model, rules):
+            logit = model(_tokens())[0, -1, 7]
+            return torch.autograd.grad(logit, param, allow_unused=True)[0]
+
+    zero = grad(["routing:detach"], router)
+    assert zero is None or not zero.abs().any()
+    routed = grad(["routing:half"], router)
+    assert routed is not None and routed.abs().sum() > 0
+    expert = grad(["expert_mlp:detach"], gate_up)
+    assert expert is not None and not expert[:, :inter].abs().any()
+    assert expert[:, inter:].abs().sum() > 0
+    both = grad(["expert_mlp:half"], gate_up)
+    assert both is not None and both[:, :inter].abs().sum() > 0
+    assert both[:, inter:].abs().sum() > 0
+    zero = grad(["shared_expert_out:detach"], shared_gate)
+    assert zero is None or not zero.abs().any()
+    mixed = grad(["shared_expert_out:half"], shared_gate)
+    assert mixed is not None and mixed.abs().sum() > 0
+
+
 def test_unbridged_gated_mlp_inside_moe_raises() -> None:
     # GLM-4-MoE's adapter does not bridge the block's shared experts (a gated MLP).
     model = _bridge("glm4_moe", dtype=torch.float32)
     with pytest.raises(RuntimeError, match="shared_experts"):
-        _input_grad(model, ["ln", "ah", "half"])
+        _input_grad(
+            model, ["ln:detach", "attn_av:detach", "mlp:half", "routing:half", "expert_mlp:half"]
+        )
 
 
 def test_softcap_bypasses_raise() -> None:
     model = _bridge("gemma2", final_logit_softcapping=0.1)
     tokens = _tokens()
-    with lrp_rules(model, ["identity"]):
+    with lrp_rules(model, ["act:identity"]):
         with pytest.raises(RuntimeError, match="softcap"):
             model.original_model(tokens, labels=tokens)  # HF's loss uses the raw softcap.
         with pytest.raises(RuntimeError, match="softcap"):
@@ -553,14 +620,14 @@ def test_final_softcap_gets_the_identity_rule() -> None:
     model = _bridge("gemma2", bias_free=True, final_logit_softcapping=0.1)
     x, grad, logit = _input_grad(model, "all")
     torch.testing.assert_close((x * grad).sum(), logit, rtol=1e-6, atol=1e-7)
-    x, grad, logit = _input_grad(model, ["ln", "ah", "half"])
+    x, grad, logit = _input_grad(model, ["ln:detach", "attn_av:detach", "mlp:half"])
     assert abs((x * grad).sum() - logit) > 1e-4
 
 
 @pytest.mark.parametrize("arch", ["llama", "gpt2", "phi3"])
 def test_identity_rule_matches_stop_gradient_ratio(arch: str) -> None:
     model = _bridge(arch)
-    _, grad, _ = _input_grad(model, ["identity"])
+    _, grad, _ = _input_grad(model, ["act:identity"])
     acts = [
         module
         for module in model.modules()
@@ -680,9 +747,9 @@ def test_relp_edge_scores_add_up_to_node_scores(arch: str, atol: float, rules: A
     "rules, match",
     [
         ((), "nonempty"),
-        (("ln", "softmax"), "nonempty"),
-        (("ah", "attn_half"), "without both"),
-        (("half", "gate"), "without both"),
+        (("ln:detach", "softmax"), "unknown rule 'softmax'"),
+        (("attn_av:detach", "attn:half"), "two effects"),
+        (("mlp:half", "mlp:detach"), "two effects"),
     ],
 )
 def test_invalid_rules_raise(rules: tuple, match: str) -> None:
@@ -701,17 +768,17 @@ def test_training_mode_raises() -> None:
 
 def test_duplicate_rules_apply_once() -> None:
     model = _bridge("llama")
-    _, once, _ = _input_grad(model, ["half", "attn_half"])
-    _, twice, _ = _input_grad(model, ["half", "attn_half", "half", "attn_half"])
+    _, once, _ = _input_grad(model, ["mlp:half", "attn:half"])
+    _, twice, _ = _input_grad(model, ["mlp:half", "attn:half", "mlp:half", "attn:half"])
     assert torch.equal(once, twice)
 
 
 @pytest.mark.parametrize(
     "arch, overrides, rules, match",
     [
-        ("gpt_oss", {}, None, "standard gated HF experts.*without 'half', 'gate' and 'identity'"),
+        ("gpt_oss", {}, None, "standard gated HF experts.*without 'routing'"),
         ("lfm2", {}, None, "Lfm2ShortConvBridge"),
-        ("gpt2", {"activation_function": "sigmoid"}, None, "Sigmoid.*without 'identity'"),
+        ("gpt2", {"activation_function": "sigmoid"}, None, "Sigmoid.*without 'act:identity'"),
     ],
 )
 def test_unsupported_components_raise_on_entry(
@@ -726,7 +793,7 @@ def test_unsupported_components_raise_on_entry(
 def test_only_components_a_requested_rule_needs_are_checked() -> None:
     # LFM2's gated short convolution is outside the LN-rule's scope.
     model = _bridge("lfm2", dtype=torch.float32)
-    _input_grad(model, ["ln"])
+    _input_grad(model, ["ln:detach"])
     with pytest.raises(NotImplementedError, match="in-place"):
         gpt2 = _bridge("gpt2")
         gpt2.blocks[0].mlp.original_component.act = nn.ReLU(inplace=True).eval()
@@ -775,22 +842,22 @@ def test_ln_rule_survives_a_stale_native_path_check(monkeypatch: pytest.MonkeyPa
     # If a future bridge sends a python-path norm through HF's native call, the rule
     # must still hold (or raise), not cut or keep the gradient through the scale.
     model = _bridge("gpt2")
-    _, expected, _ = _input_grad(model, ["ln"])
+    _, expected, _ = _input_grad(model, ["ln:detach"])
 
     def native_forward(self: NormalizationBridge, x: torch.Tensor, **_: Any) -> torch.Tensor:
         return self.hook_out(self._hf_autograd_forward_with_hooks(self.hook_in(x)))
 
     monkeypatch.setattr(NormalizationBridge, "forward", native_forward)
-    _, grad, _ = _input_grad(model, ["ln"])
+    _, grad, _ = _input_grad(model, ["ln:detach"])
     torch.testing.assert_close(grad, expected, rtol=0, atol=1e-12)
 
 
 def test_plain_hf_norms_inside_components_get_the_ln_rule() -> None:
     # DeepSeek-V2 wraps q_a_layernorm and kv_a_layernorm as plain components.
     model = _bridge("deepseek_v2", dtype=torch.float32)
-    with lrp_rules(model, ["ln", "ah"]) as sites:
-        assert any(site.endswith("kv_a_layernorm") for site in sites["ln"])
-    _input_grad(model, ["ln", "ah"])
+    with lrp_rules(model, ["ln:detach", "attn_av:detach"]) as sites:
+        assert any(site.endswith("kv_a_layernorm") for site in sites["ln:detach"])
+    _input_grad(model, ["ln:detach", "attn_av:detach"])
 
 
 def test_bypassed_sites_raise_during_forward() -> None:
@@ -800,18 +867,20 @@ def test_bypassed_sites_raise_during_forward() -> None:
     # A forward-hook edit of a native-path norm internal replaces HF's norm call.
     model = _bridge("llama")
     edit = (("blocks.0.ln1.hook_normalized", lambda t, hook: t * 1.0),)
-    with pytest.raises(RuntimeError, match="'ln' LRP rule did not run in blocks.0.ln1"):
+    with pytest.raises(RuntimeError, match="'ln:detach' LRP rule did not run in blocks.0.ln1"):
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
-            _input_grad(model, ["ln"], fwd_hooks=edit)
+            _input_grad(model, ["ln:detach"], fwd_hooks=edit)
 
 
 def test_yields_the_components_each_rule_covers() -> None:
     with lrp_rules(_bridge("llama")) as sites:
-        assert "ln_final" in sites["ln"] and all(sites.values())
-        assert all(site.startswith("blocks.") for site in sites["half"] + sites["ah"])
-    with lrp_rules(_bridge("gpt2"), ["ln", "half"]) as sites:
-        assert sites["half"] == []  # No gated MLP: the rule has nothing to act on.
+        assert "ln_final" in sites["ln:detach"]
+        assert all(
+            site.startswith("blocks.") for site in sites["mlp:half"] + sites["attn_av:detach"]
+        )
+    with lrp_rules(_bridge("gpt2"), ["ln:detach", "mlp:half"]) as sites:
+        assert sites["mlp:half"] == []  # No gated MLP: the rule has nothing to act on.
 
 
 def _frozen_rms_norm(self: Any, x: torch.Tensor) -> torch.Tensor:
@@ -846,8 +915,7 @@ def _lxt_cp_twin(arch: str) -> nn.Module:
 
 @pytest.mark.parametrize("arch", ["llama", "gpt2"])
 def test_lxt_cp_lrp_preset_matches_lxt(arch: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    rules: list[LRPRule] = ["ln", "ah", "gate", "identity"]
-    _, grad, _ = _input_grad(_bridge(arch, _attn_implementation="eager"), rules)
+    _, grad, _ = _input_grad(_bridge(arch, _attn_implementation="eager"), _CP_LRP)
     twin = _lxt_cp_twin(arch)
     softmax = torch.nn.functional.softmax
     monkeypatch.setattr(torch.nn.functional, "softmax", lambda *a, **k: softmax(*a, **k).detach())
@@ -860,7 +928,7 @@ def test_lxt_cp_lrp_preset_matches_lxt(arch: str, monkeypatch: pytest.MonkeyPatc
 def test_constant_gates_conserve_relevance_on_moe(arch: str) -> None:
     # Constant routing weights and gates leave every MoE block linear in its input.
     model = _bridge(arch, bias_free=True, _experts_implementation="eager")
-    x, grad, logit = _input_grad(model, ["ln", "ah", "gate", "identity"])
+    x, grad, logit = _input_grad(model, _CP_LRP)
     torch.testing.assert_close((x * grad).sum(), logit, rtol=1e-6, atol=1e-7)
     x, grad, logit = _input_grad(model, "all")
     assert abs((x * grad).sum() - logit) > 1e-5  # The Half-rule lets the router absorb some.
@@ -907,7 +975,7 @@ def test_double_backward_raises() -> None:
 def test_shared_modules_get_one_rule() -> None:
     # A norm (Llama) or projection (GPT-J, delegated) shared by two layers: same gradients as
     # two separate copies with the same weights; a scale applied twice would compound.
-    for arch, rules in (("llama", ["ln"]), ("gptj", ["attn_half"])):
+    for arch, rules in (("llama", ["ln:detach"]), ("gptj", ["attn:half"])):
         model = _bridge(arch)
         first, second = model.blocks[0], model.blocks[1]
         part = "ln1" if arch == "llama" else "attn"
@@ -976,8 +1044,8 @@ def test_vision_language_model() -> None:
             (grad,) = torch.autograd.grad(logit, pixels)
     finally:
         jaxtyping.config.update("jaxtyping_disable", False)
-    assert any(site.startswith("vision_encoder") for site in sites["ah"])
-    assert "vision_projector" in sites["identity"] and torch.isfinite(grad).all()
+    assert any(site.startswith("vision_encoder") for site in sites["attn_av:detach"])
+    assert "vision_projector" in sites["act:identity"] and torch.isfinite(grad).all()
 
 
 def test_constant_gate_on_gated_attention_outputs() -> None:
@@ -986,13 +1054,16 @@ def test_constant_gate_on_gated_attention_outputs() -> None:
     model = _bridge("hrm_text", bias_free=True)
     store: dict[str, torch.Tensor] = {}
     keep = [("embed.hook_out", lambda t, hook: store.update(x=t))]
-    with lrp_rules(model, ["ln", "ah", "gate", "identity"]) as sites, model.hooks(fwd_hooks=keep):
+    with lrp_rules(model, _CP_LRP) as sites, model.hooks(fwd_hooks=keep):
         logit = model(_tokens())[0, -1, 7]
         (grad,) = torch.autograd.grad(logit, store["x"])
-    assert any(site.endswith("attn") for site in sites["gate"])
+    assert any(site.endswith("attn") for site in sites["attn_out:detach"])
     torch.testing.assert_close((store["x"] * grad).sum(), logit.detach(), rtol=1e-6, atol=1e-7)
+    # The default covers the output gate too; the uniform attention rules refuse it.
+    with lrp_rules(model) as sites:
+        assert any(site.endswith("attn") for site in sites["attn_out:detach"])
     with pytest.raises(NotImplementedError, match="gated output"):
-        with lrp_rules(model):
+        with lrp_rules(model, ["attn:half"]):
             pass
 
 
@@ -1002,7 +1073,7 @@ def test_bypass_with_frozen_input_raises() -> None:
     model = _bridge("llama", compat="processed")
     model.requires_grad_(False)
     leaf = [("blocks.1.mlp.gate.hook_out", lambda t, hook: t.detach().requires_grad_())]
-    with pytest.raises(RuntimeError, match="'identity' LRP rule did not run"):
+    with pytest.raises(RuntimeError, match="'act:identity' LRP rule did not run"):
         with lrp_rules(model), model.hooks(fwd_hooks=leaf):
             model(_tokens())
 
@@ -1016,7 +1087,7 @@ def test_attention_projection_bypass_raises() -> None:
     bypass = nn.Linear(weight.shape[1], weight.shape[0], bias=False, dtype=weight.dtype).eval()
     bypass.weight = weight  # Same projection, but not the bridged module.
     setattr(hf_attn, "k_proj", bypass)
-    for rules in (["ah"], ["attn_half"]):
+    for rules in (["attn_av:detach"], ["attn:half"]):
         with pytest.raises(RuntimeError, match="did not run in blocks.0.attn"):
             _input_grad(model, rules)
 
@@ -1029,5 +1100,5 @@ def test_one_module_with_two_roles_raises() -> None:
     vision_mlp: Any = model.vision_encoder.encoder_layers[0].mlp.original_component
     text_mlp.act_fn = vision_mlp.activation_fn
     with pytest.raises(NotImplementedError, match="two rules"):
-        with lrp_rules(model, ["ln", "ah", "gate", "identity"]):
+        with lrp_rules(model, ["ln:detach", "attn_av:detach", "mlp:detach", "act:identity"]):
             pass

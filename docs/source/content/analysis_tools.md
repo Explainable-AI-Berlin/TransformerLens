@@ -228,12 +228,13 @@ API: {func}`~transformer_lens.tools.analysis.attribution_patching.faithfulness`.
 
 `lrp_rules(model)` changes the backward pass, not the analysis: inside the block, plain
 gradients, `run_with_cache(..., incl_bwd=True)`, backward hooks and `attribution_patch` all
-use the LN-, AH-, Half- and Identity-rules (RelP with the AH-rule). Presets give RelP's own
-rules, AttnLRP (`rules=["ln", "attn_half", "half", "identity"]`) and LXT's CP-LRP
-(`rules=["ln", "ah", "gate", "identity"]`). With the default rules or CP-LRP, the input
-relevance of a dense bias-free model sums to the explained logit; biases, the MoE router under
-the Half-rule and AttnLRP's softmax rule absorb part of it. See [LRP rules](lrp.md) for each
-rule, recipes, preset choice and the support matrix.
+use LRP rules, spelled `site:effect` (`ln:detach` is the LN-rule, `attn_av:detach` the
+AH-rule, `mlp:half` the uniform rule on gated MLPs, `act:identity` the Identity-rule); the
+default is RelP with the AH-rule, and the AttnLRP and LXT CP-LRP presets are documented rule
+lists. With the default rules or CP-LRP, the input relevance of a dense bias-free model sums
+to the explained logit; biases, the MoE router under `routing:half` and AttnLRP's softmax
+rule absorb part of it. See [LRP rules](lrp.md) for the rule matrix, recipes, preset choice
+and the support table.
 
 API: {func}`~transformer_lens.tools.analysis.lrp.lrp_rules`.
 

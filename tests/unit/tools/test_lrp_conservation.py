@@ -17,7 +17,8 @@ from transformer_lens.model_bridge.generalized_components import (
 from transformer_lens.tools.analysis import lrp_rules
 from transformer_lens.tools.analysis.lrp import DEFAULT_RULES, LRPRule
 
-_CP_LRP: list[LRPRule] = ["ln", "ah", "gate", "identity"]
+_CP_LRP: list[LRPRule] = ["ln:detach", "attn_av:detach", "attn_out:detach", "mlp:detach"]
+_CP_LRP += ["routing:detach", "expert_mlp:detach", "shared_expert:detach", "act:identity"]
 _PRESETS = {"default": DEFAULT_RULES, "cp_lrp": _CP_LRP}
 _DECODERS = [arch for arch in _CONSERVATION_ARCHS if arch not in ("bert", "roberta")]
 # Decoders with biases in their norms, attention and MLPs (and GPT-J in its unembedding).

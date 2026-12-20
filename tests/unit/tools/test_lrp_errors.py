@@ -51,9 +51,16 @@ def _enter(model: TransformerBridge, rules: Any = None) -> None:
     [
         ("ln", r"not the string 'ln'; for a single rule pass \['ln'\]"),
         ((), "nonempty.*pass None for the default"),
-        (["ln", "softmax"], r"unknown: \['softmax'\]"),
-        (["ah", "attn_half"], "'ah' and 'attn_half' rewrite the same attention layers"),
-        (["half", "gate"], "'half' and 'gate' rewrite the same gated products"),
+        (["ln:detach", "softmax"], "unknown rule 'softmax'"),
+        (["ah"], "unknown rule 'ah'"),  # Pre-grammar names are not aliased.
+        (["ln:freeze"], "unknown rule 'ln:freeze'"),
+        (["attn_qk:detach"], "QK\\^T is symmetric"),
+        (["attn_out:half"], "not implemented; use 'attn_out:detach'"),
+        (["act:half"], "an activation is not a product"),
+        (["attn:half", "attn_qk:half"], "'attn_qk:half' and 'attn:half' both select"),
+        (["attn:half", "attn_av:detach"], "two effects"),
+        (["mlp:half", "mlp:detach"], "two effects"),
+        (["attn_qk:half", "attn_av:detach"], "no gradient through QK"),
     ],
 )
 def test_invalid_rule_sets_name_the_problem(rules: Any, match: str) -> None:
@@ -88,8 +95,8 @@ def _with_stub(component: nn.Module) -> TransformerBridge:
     [
         # Stubs added after setup lack a component prefix; match on the class name.
         (OpaqueBlockBridge("stub"), None, r"\(OpaqueBlockBridge\): not supported"),
-        (AltUpBlockBridge("stub"), ["ln"], r"\(AltUpBlockBridge\): not supported"),
-        (GatedRMSNormBridge("stub"), None, "gated norm: use rules without 'ln', 'half' or 'gate'"),
+        (AltUpBlockBridge("stub"), ["ln:detach"], r"\(AltUpBlockBridge\): not supported"),
+        (GatedRMSNormBridge("stub"), None, "gated norm: use rules without 'ln:detach'"),
     ],
 )
 def test_unsupported_components_raise_on_entry(component: Any, rules: Any, match: str) -> None:
@@ -98,29 +105,31 @@ def test_unsupported_components_raise_on_entry(component: Any, rules: Any, match
 
 
 def test_gated_norm_is_only_refused_by_the_rules_it_breaks() -> None:
-    _enter(_with_stub(GatedRMSNormBridge("stub")), ["ah", "identity"])
+    _enter(_with_stub(GatedRMSNormBridge("stub")), ["attn_av:detach", "act:identity"])
 
 
 def test_gated_attention_output_refuses_attn_half() -> None:
     # HRM-Text multiplies each attention output by sigmoid(gate_proj(x)).
     with pytest.raises(LRPUnsupportedError, match="gated output: use rules without"):
-        _enter(_bridge("hrm_text"), ["ln", "attn_half"])
+        _enter(_bridge("hrm_text"), ["ln:detach", "attn:half"])
 
 
 def test_unknown_norm_class_raises() -> None:
     model = _bridge("llama")
     hf_norm = model.blocks[0].ln1.original_component
     hf_norm.__class__ = type("ScaleShift", (type(hf_norm),), {})
-    with pytest.raises(LRPUnsupportedError, match="ScaleShift is not a known norm.*without 'ln'"):
-        _enter(model, ["ln"])
-    _enter(model, ["ah"])
+    with pytest.raises(
+        LRPUnsupportedError, match="ScaleShift is not a known norm.*without 'ln:detach'"
+    ):
+        _enter(model, ["ln:detach"])
+    _enter(model, ["attn_av:detach"])
 
 
 def test_hf_attention_without_separate_projections_raises() -> None:
     # GPT-J runs attention in HF; shared K/V cannot be scaled separately.
     model = _bridge("gptj")
     model.blocks[0].attn._modules["v"] = model.blocks[0].attn._modules["k"]
-    for rules in (["ah"], ["attn_half"]):
+    for rules in (["attn_av:detach"], ["attn:half"]):
         with pytest.raises(LRPUnsupportedError, match="no separate q, k and v projections"):
             _enter(model, rules)
 
@@ -129,8 +138,8 @@ def test_keyword_called_norm_raises() -> None:
     model = _bridge("llama")
     hf_norm = model.blocks[0].ln1.original_component
     x = torch.randn(1, 3, 32, dtype=torch.float64, requires_grad=True)
-    with lrp_rules(model, ["ln"]):
-        with pytest.raises(LRPRuntimeError, match="keyword arguments.*without 'ln'"):
+    with lrp_rules(model, ["ln:detach"]):
+        with pytest.raises(LRPRuntimeError, match="keyword arguments.*without 'ln:detach'"):
             hf_norm(hidden_states=x)
 
 
@@ -139,8 +148,10 @@ def test_experts_called_with_keywords_raise() -> None:
     experts: Any = model.blocks[0].mlp.original_component.experts
     if isinstance(experts, GeneralizedComponent):
         experts = experts.original_component
-    with lrp_rules(model, ["half"]):
-        with pytest.raises(LRPRuntimeError, match="not called positionally.*without 'half'"):
+    with lrp_rules(model, ["expert_mlp:half"]):
+        with pytest.raises(
+            LRPRuntimeError, match="not called positionally.*without 'expert_mlp:half'"
+        ):
             experts(hidden_states=torch.zeros(3, 32))
 
 
@@ -154,19 +165,21 @@ def test_bypassed_rules_name_the_component_and_the_remedy() -> None:
     setattr(hf_mlp, "down_proj", bypass)
     with pytest.raises(
         LRPRuntimeError,
-        match="'half' LRP rule did not run in blocks.0.mlp.*" "Use rules without 'half'",
+        match="'mlp:half' LRP rule did not run in blocks.0.mlp.*" "Use rules without 'mlp:half'",
     ):
-        _input_grad(model, ["half"])
+        _input_grad(model, ["mlp:half"])
     # Processed weights call the activation as a function.
-    with pytest.raises(LRPRuntimeError, match="'identity'.*no_processing=True"):
+    with pytest.raises(LRPRuntimeError, match="'act:identity'.*no_processing=True"):
         _input_grad(_bridge("llama", compat="processed"), "all")
 
 
 def test_activations_outside_covered_components_raise_during_forward() -> None:
     # GLM-4-MoE's adapter does not bridge the block's shared experts (a gated MLP).
     model = _bridge("glm4_moe", dtype=torch.float32)
-    with pytest.raises(LRPRuntimeError, match="shared_experts.*without 'half', 'gate' and"):
-        _input_grad(model, ["ln", "ah", "half"])
+    with pytest.raises(LRPRuntimeError, match="shared_experts.*without 'routing'"):
+        _input_grad(
+            model, ["ln:detach", "attn_av:detach", "mlp:half", "routing:half", "expert_mlp:half"]
+        )
 
 
 def _lrp_warnings(model: TransformerBridge, rules: Any) -> list[warnings.WarningMessage]:
@@ -178,22 +191,48 @@ def _lrp_warnings(model: TransformerBridge, rules: Any) -> list[warnings.Warning
 
 def test_explicit_rule_without_sites_warns() -> None:
     model = _bridge("gpt2")  # No gated MLP.
-    caught = _lrp_warnings(model, ["ln", "half"])
+    caught = _lrp_warnings(model, ["ln:detach", "mlp:half"])
     assert [str(w.message) for w in caught] == [
-        "The LRP rule 'half' found no gated products (gated MLPs, MoE experts, gated "
-        "attention outputs) in this model, so it has no effect."
+        "The LRP rule 'mlp:half' found no gated MLPs in this model, so it has no effect."
     ]
     assert caught[0].filename == __file__  # Points at the caller's with statement.
-    assert not _lrp_warnings(_bridge("llama"), ["ln", "half"])
+    assert not _lrp_warnings(_bridge("llama"), ["ln:detach", "mlp:half"])
 
 
 @pytest.mark.parametrize(
     "rules",
     [
         None,
-        ["ln", "identity", "half"],  # RelP
-        ["ln", "attn_half", "half", "identity"],  # AttnLRP
-        ["ln", "ah", "gate", "identity"],  # CP-LRP, which the docs recommend for GPT-2
+        # RelP
+        [
+            "ln:detach",
+            "act:identity",
+            "mlp:half",
+            "routing:half",
+            "expert_mlp:half",
+            "shared_expert:half",
+        ],
+        # AttnLRP
+        [
+            "ln:detach",
+            "attn:half",
+            "mlp:half",
+            "routing:half",
+            "expert_mlp:half",
+            "shared_expert:half",
+            "act:identity",
+        ],
+        # CP-LRP, which the docs recommend for GPT-2
+        [
+            "ln:detach",
+            "attn_av:detach",
+            "attn_out:detach",
+            "mlp:detach",
+            "routing:detach",
+            "expert_mlp:detach",
+            "shared_expert:detach",
+            "act:identity",
+        ],
     ],
 )
 def test_documented_presets_do_not_warn_on_models_lacking_an_operation(rules: Any) -> None:
@@ -205,4 +244,4 @@ def test_ln_rule_on_float16_warns(dtype: torch.dtype, warned: bool) -> None:
     model = _bridge("gpt2", dtype=dtype)
     caught = [w for w in _lrp_warnings(model, None) if "float16" in str(w.message)]
     assert bool(caught) == warned
-    assert not [w for w in _lrp_warnings(model, ["ah"]) if "float16" in str(w.message)]
+    assert not [w for w in _lrp_warnings(model, ["attn_av:detach"]) if "float16" in str(w.message)]

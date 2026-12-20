@@ -13,6 +13,7 @@ import transformers
 from torch import nn
 
 from tests.unit.tools.test_lrp import (
+    _CP_LRP,
     _VOCAB,
     _bridge,
     _divide_gradient,
@@ -76,7 +77,7 @@ def _per_layer(model: TransformerBridge, point: str, fn: Callable[..., Any]) -> 
     return tuple((f"blocks.{i}.attn.{point}", fn) for i in range(len(model.blocks)))
 
 
-@pytest.mark.parametrize("rules", [None, ["ln", "ah", "gate", "identity"]])
+@pytest.mark.parametrize("rules", [None, _CP_LRP])
 @pytest.mark.parametrize("arch", _FAMILIES)
 def test_rebuilt_attention_families_conserve_the_logit(arch: str, rules: Any) -> None:
     model = _family_bridge(arch, bias_free=True)
@@ -92,16 +93,44 @@ def test_rebuilt_attention_families_conserve_the_logit(arch: str, rules: Any) ->
 def test_rebuilt_attention_families_match_attention_oracles(arch: str) -> None:
     model = _family_bridge(arch)
     # AH-rule: the pattern is a constant.
-    _, grad, _ = _input_grad(model, ["ah"])
+    _, grad, _ = _input_grad(model, ["attn_av:detach"])
     detach = _per_layer(model, "hook_pattern", lambda t, hook: t.detach())
     _, oracle, _ = _input_grad(model, "plain", fwd_hooks=detach)
     torch.testing.assert_close(grad, oracle, rtol=0, atol=1e-12)
     # AttnLRP: pattern gradient / 4 (QK^T and pattern @ V), values / 2.
-    _, grad, _ = _input_grad(model, ["attn_half"])
+    _, grad, _ = _input_grad(model, ["attn:half"])
     quarter = _per_layer(model, "hook_pattern", lambda t, hook: _divide_gradient(t, 4))
     half = _per_layer(model, "hook_v", lambda t, hook: _divide_gradient(t, 2))
     _, oracle, _ = _input_grad(model, "plain", fwd_hooks=quarter + half)
     torch.testing.assert_close(grad, oracle, rtol=1e-10, atol=1e-12)
+
+
+@pytest.mark.parametrize("arch", ["llama", "gpt2"])
+def test_attention_sub_rules_match_their_own_oracles(arch: str) -> None:
+    # Rebuilt attention runs through hook_pattern, so a gradient scale there is an oracle;
+    # for HF-run attention see test_lrp.test_attention_sub_rules_on_hf_attention.
+    model = _bridge(arch)
+    quarter = _per_layer(model, "hook_pattern", lambda t, hook: _divide_gradient(t, 2))
+    half = _per_layer(model, "hook_v", lambda t, hook: _divide_gradient(t, 2))
+    # Uniform rule on QK^T only: queries and keys get half their gradient, values all of it.
+    _, grad, _ = _input_grad(model, ["attn_qk:half"])
+    _, oracle, _ = _input_grad(model, "plain", fwd_hooks=quarter)
+    torch.testing.assert_close(grad, oracle, rtol=1e-9, atol=1e-11)
+    # Uniform rule on pattern @ V only: pattern branch and values each get half.
+    _, grad, _ = _input_grad(model, ["attn_av:half"])
+    _, oracle, _ = _input_grad(model, "plain", fwd_hooks=quarter + half)
+    torch.testing.assert_close(grad, oracle, rtol=1e-9, atol=1e-11)
+
+
+@pytest.mark.parametrize("arch", ["llama", "opt"])
+def test_attention_sub_rules_compose_to_the_uniform_rule(arch: str) -> None:
+    def build() -> TransformerBridge:
+        # OPT runs attention inside HF only when eager.
+        return _bridge(arch, _attn_implementation="eager") if arch == "opt" else _bridge(arch)
+
+    _, together, _ = _input_grad(build(), ["attn_qk:half", "attn_av:half"])
+    _, sugar, _ = _input_grad(build(), ["attn:half"])
+    assert torch.equal(together, sugar)
 
 
 def _native() -> TransformerBridge:
@@ -124,21 +153,21 @@ def _native() -> TransformerBridge:
 def test_native_source_attention_gets_the_rules_through_its_pattern_seam() -> None:
     # Native attention applies hook_pattern (as pattern_fn) before its own pattern @ V.
     model = _native()
-    _, grad, _ = _input_grad(model, ["ah"])
+    _, grad, _ = _input_grad(model, ["attn_av:detach"])
     detach = _per_layer(model, "hook_pattern", lambda t, hook: t.detach())
     _, oracle, _ = _input_grad(model, "plain", fwd_hooks=detach)
     torch.testing.assert_close(grad, oracle, rtol=1e-5, atol=1e-7)
-    _, grad, _ = _input_grad(model, ["attn_half"])
+    _, grad, _ = _input_grad(model, ["attn:half"])
     quarter = _per_layer(model, "hook_pattern", lambda t, hook: _divide_gradient(t, 4))
     half = _per_layer(model, "hook_v", lambda t, hook: _divide_gradient(t, 2))
     _, oracle, _ = _input_grad(model, "plain", fwd_hooks=quarter + half)
     torch.testing.assert_close(grad, oracle, rtol=1e-5, atol=1e-7)
     # The native MLP calls its activation as a function, so the Identity-rule cannot reach it.
-    with pytest.raises(NotImplementedError, match="no activation module.*without 'identity'"):
+    with pytest.raises(NotImplementedError, match="no activation module.*without 'act:identity'"):
         with lrp_rules(model):
             pass
-    with lrp_rules(model, ["ln", "ah"]) as sites:
-        assert len(sites["ah"]) == 2 and sites["ln"]
+    with lrp_rules(model, ["ln:detach", "attn_av:detach"]) as sites:
+        assert len(sites["attn_av:detach"]) == 2 and sites["ln:detach"]
 
 
 def _gaussian_cdf(x: torch.Tensor) -> torch.Tensor:
@@ -218,7 +247,7 @@ def test_ln_rule_keeps_norm_parameter_gradients_ordinary(arch: str) -> None:
     store: dict[str, torch.Tensor] = {}
     fwd = [("blocks.0.ln1.hook_in", lambda t, hook: store.update(x=t))]
     bwd = [("blocks.0.ln1.hook_out", lambda g, hook: store.update(g=g))]
-    with lrp_rules(model, ["ln"]), model.hooks(fwd_hooks=fwd, bwd_hooks=bwd):
+    with lrp_rules(model, ["ln:detach"]), model.hooks(fwd_hooks=fwd, bwd_hooks=bwd):
         logit = model(_tokens())[0, -1, 7]
         grads = torch.autograd.grad(logit, params)
     x, upstream = store["x"].detach(), store["g"]
@@ -239,7 +268,7 @@ def _scale_names(model: TransformerBridge) -> list[str]:
 def test_ln_rule_holds_an_edited_python_path_scale_constant() -> None:
     model = _bridge("gpt2")
     edited = "blocks.0.ln1.hook_scale"
-    _, grad, _ = _input_grad(model, ["ln"], fwd_hooks=((edited, lambda t, hook: 2 * t),))
+    _, grad, _ = _input_grad(model, ["ln:detach"], fwd_hooks=((edited, lambda t, hook: 2 * t),))
     oracle_hooks = tuple(
         (
             name,
@@ -255,7 +284,7 @@ def test_ln_rule_holds_an_edited_python_path_scale_constant() -> None:
 def test_backward_hooks_on_norm_internals_leave_the_rule_in_place(arch: str) -> None:
     # On llama these hooks make the norm fall back to the python path; the LN-rule follows.
     model = _bridge(arch)
-    _, expected, _ = _input_grad(model, ["ln"])
+    _, expected, _ = _input_grad(model, ["ln:detach"])
     seen: dict[str, torch.Tensor] = {}
     points = ["blocks.0.ln1.hook_scale", "blocks.0.ln1.hook_normalized"]
     with warnings.catch_warnings():
@@ -263,7 +292,7 @@ def test_backward_hooks_on_norm_internals_leave_the_rule_in_place(arch: str) -> 
         with model.hooks(
             bwd_hooks=[(p, lambda g, hook: seen.update({hook.name: g})) for p in points]
         ):
-            _, grad, _ = _input_grad(model, ["ln"])
+            _, grad, _ = _input_grad(model, ["ln:detach"])
     assert set(seen) == set(points) and seen[points[0]].abs().sum() > 0
     # The fallback moves plain gradients by the same ~7e-8 (HF RMSNorm runs in float32).
     torch.testing.assert_close(grad, expected, rtol=1e-6, atol=2e-7)
