@@ -75,6 +75,42 @@ first-order: a double backward through them raises. They are tested in eager mod
 with `torch.compile` or gradient checkpointing. Entering `lrp_rules` again on a model where it
 is already active raises, because the rules would stack.
 
+## Filtering rules to components
+
+`filters` maps a rule (or a site prefix of rules in the set) to a names filter in TL's
+`names_filter` convention — a component name, a sequence of names, or a predicate on names —
+matched against the canonical component names that `sites` and the coverage report list:
+
+```python
+with lrp_rules(
+    model,
+    ["ln:detach", "attn_av:detach", "mlp:half", "act:identity"],
+    filters={"mlp:half": lambda name: name != "blocks.3.mlp"},
+) as sites:
+    ...
+```
+
+A rule applies only to the components its filter admits. An excluded component keeps its
+ordinary gradients — deliberately: no rule, no tripwire, and no refusal, even where the rule
+would otherwise raise on entry. Excluding a component a rule cannot cover is therefore the
+explicit per-component opt-out for partially supported models — a gated norm under
+`ln:detach`, or a hybrid stack's convolution mixers under the attention rules
+(`filters={"attn_av:detach": lambda name: ".attn" in name}` runs LFM2) — and the exclusions
+stay visible in `lrp_coverage(...).excluded`.
+
+- A filter for a rule not in the set, two filters covering the same rule, or a value that is
+  not a name, a sequence of names or a callable is an `LRPConfigError`.
+- A filter that excludes every component of its rule warns (`LRPWarning`, also for the
+  presets), so a misspelled name degrades into a visible warning, not a silent ablation.
+- `act:identity` covers a gated component's activation whenever the matching `:detach` rule
+  does not — including when a filter excludes that component from the detach rule.
+- The MLM-head and softcap sites are filtered by the names `sites` shows for them
+  (`"MLM head activation"`, `"final-logit softcap"`).
+- Unbridged modules guarded only by runtime tripwires (GLM-4-MoE's shared experts) have no
+  canonical component name and cannot be filtered.
+- Any filtered rule set is an ablation configuration: the conservation statements in this
+  document no longer apply to it.
+
 ## Presets
 
 Writing `PRODUCTS_HALF` for `["mlp:half", "routing:half", "expert_mlp:half",
@@ -254,8 +290,10 @@ surveys every rule separately, so the effects of one site can be compared; a giv
 list is surveyed together, exactly as `lrp_rules` would apply it (under
 `["mlp:detach", "act:identity"]` the detach rule absorbs the gated activations).
 `lrp_rules` with the
-same rules installs exactly when the survey's `ok` holds; runtime-only failures (the
-rows above that raise `RuntimeError` on the forward) are beyond a static survey.
+same rules and filters installs exactly when the survey's `ok` holds; runtime-only
+failures (the rows above that raise `RuntimeError` on the forward) are beyond a static
+survey. With `filters`, the components a filter deselected are reported per rule in
+`excluded`.
 
 ```python
 from transformer_lens.tools.analysis import lrp_coverage
@@ -276,13 +314,14 @@ code keeps working. Each message names the component and the rules to drop.
 
 | Class | Builtin | Raised for |
 |---|---|---|
-| `LRPConfigError` | `ValueError` | An empty or unknown rule, a string instead of a list (`rules="ln:detach"`; pass `["ln:detach"]`), two effects on one site (`mlp:half` and `mlp:detach`), a rule selected twice, an undefined cell (`attn_qk:detach`), the inert pair `attn_av:detach` + `attn_qk:half`, or a module in training mode. On entry. |
+| `LRPConfigError` | `ValueError` | An empty or unknown rule, a string instead of a list (`rules="ln:detach"`; pass `["ln:detach"]`), two effects on one site (`mlp:half` and `mlp:detach`), a rule selected twice, an undefined cell (`attn_qk:detach`), the inert pair `attn_av:detach` + `attn_qk:half`, an invalid `filters` mapping, or a module in training mode. On entry. |
 | `LRPUnsupportedError` | `NotImplementedError` | A requested rule meets a component it cannot cover. On entry. |
 | `LRPRuntimeError` | `RuntimeError` | A forward that needs gradients bypassed a rule, or `lrp_rules` is already active on the model. |
 
 `LRPWarning` (a `UserWarning`) flags a rule of a custom set that finds nothing to act on
-(`["ln:detach", "mlp:half"]` on GPT-2) and the LN-rule on float16 models. The presets above
-never warn about a missing operation (CP-LRP's `mlp:detach` on GPT-2).
+(`["ln:detach", "mlp:half"]` on GPT-2), a filter that excluded every component of its rule,
+and the LN-rule on float16 models. The presets above never warn about a missing operation
+(CP-LRP's `mlp:detach` on GPT-2), but filter warnings fire even for them.
 
 ## Conservation and interpretation
 

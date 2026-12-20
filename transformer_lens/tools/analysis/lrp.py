@@ -42,8 +42,18 @@ import itertools
 import sys
 import warnings
 from contextlib import contextmanager
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Callable, Collection, Iterator, Optional, Union
+from dataclasses import dataclass, field
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Collection,
+    Iterator,
+    Mapping,
+    Optional,
+    Sequence,
+    Union,
+)
 
 import torch
 from torch import nn
@@ -140,6 +150,20 @@ _SITE_TARGETS: dict[str, str] = {
 }
 _TARGETS: dict[LRPRule, str] = {rule: _SITE_TARGETS[rule.split(":")[0]] for rule in ALL_RULES}
 Scale = Union[float, torch.Tensor]
+# TL's names_filter convention (hook_points.NamesFilter), matched against the canonical
+# component names that ``sites`` and the coverage report list: None selects everything, a
+# string one exact name, a sequence its members, a callable whatever it returns True for.
+NamesFilter = Optional[Union[Callable[[str], bool], Sequence[str], str]]
+
+
+def _admits(names_filter: NamesFilter, name: str) -> bool:
+    if names_filter is None:
+        return True
+    if isinstance(names_filter, str):
+        return name == names_filter
+    if callable(names_filter):
+        return bool(names_filter(name))
+    return name in names_filter
 
 
 class LRPError(Exception):
@@ -306,15 +330,22 @@ def _gate_and_out(module: nn.Module) -> tuple[Any, Any]:
     return None, None
 
 
+def _moe_candidate(module: nn.Module) -> bool:
+    """Whether ``module`` is the sparse MoE block that owns its experts (checked without
+    raising, so a filtered-out block can be skipped before :func:`_experts` refuses it)."""
+    if not isinstance(module, MoEBridge) or module.bound_dense:
+        return False
+    hf = module.original_component
+    # A bridge around the experts module itself (Qwen2-MoE): its MoE block covers it.
+    return getattr(hf, "experts", None) is not None or not hasattr(hf, "act_fn")
+
+
 def _experts(module: nn.Module, rule: str) -> Optional[nn.Module]:
     """The experts module of a sparse MoE block, if ``module`` is one; raises if unsupported."""
-    if not isinstance(module, MoEBridge) or module.bound_dense:
+    if not _moe_candidate(module):
         return None
     hf = module.original_component
     experts = getattr(hf, "experts", None)
-    # A bridge around the experts module itself (Qwen2-MoE): its MoE block covers it.
-    if experts is None and hasattr(hf, "act_fn"):
-        return None
     # HF's experts interface is recognised by its private default gate; anything else, or a
     # rename, fails closed.
     apply_gate = getattr(type(_unwrap(experts)), "_apply_gate", None)
@@ -347,9 +378,13 @@ class _Installer:
     cover. Every site is a key; ``fired`` holds the keys that ran since their owners'
     ``hook_in``, and each (owner, rule) requires its keys at ``hook_out``."""
 
-    def __init__(self, rules: Collection[LRPRule]):
+    def __init__(
+        self, rules: Collection[LRPRule], filters: Optional[dict[LRPRule, NamesFilter]] = None
+    ):
         self.handles: list[torch.utils.hooks.RemovableHandle] = []
         self.sites: dict[LRPRule, list[str]] = {rule: [] for rule in rules}
+        self.filters = filters or {}
+        self.excluded: dict[LRPRule, list[str]] = {rule: [] for rule in rules}
         self.shared_experts: set[int] = set()  # ids of MoE blocks' shared_expert components
         self.fired: set[int] = set()
         self.required: dict[tuple[int, str], set[int]] = {}
@@ -358,6 +393,16 @@ class _Installer:
         self.modules: dict[tuple[int, str], tuple[tuple, set[int]]] = {}
         self.filled_caches: set[int] = set()
         self.keys = itertools.count()
+
+    def allowed(self, rule: LRPRule, name: str) -> bool:
+        return _admits(self.filters.get(rule), name)
+
+    def skip(self, rule: LRPRule, name: str) -> bool:
+        """Whether the filter excludes ``name`` for ``rule``; records the exclusion."""
+        if self.allowed(rule, name):
+            return False
+        self.excluded[rule].append(name)
+        return True
 
     def hook(self, module: nn.Module, fn: Callable[..., Any]) -> None:
         # Raw torch hooks, not HookPoint.add_hook: components change their forward when a hook
@@ -435,6 +480,11 @@ class _Installer:
         hf_norm = norm.original_component
         if hf_norm is None or isinstance(hf_norm, nn.Identity):
             return
+        if self.skip("ln:detach", _name(norm)):  # Also suppresses the unknown-class refusal.
+            # Mark the HF module handled, or uncovered() would rediscover it under its
+            # HF-tree name (blocks.0.ln_1 for blocks.0.ln1) and undo the exclusion.
+            self.modules.setdefault((id(hf_norm), "out"), (("ln-excluded",), set()))
+            return
         if not type(hf_norm).__name__.endswith("Norm"):
             raise LRPUnsupportedError(
                 f"LN-rule on {_name(norm)}: {type(hf_norm).__name__} is not a known norm "
@@ -467,10 +517,13 @@ class _Installer:
         self, name: str, hf_norm: nn.Module, bias: Any, centered: bool, eps: Scale, key: int
     ) -> None:
         """LN-rule on an HF norm module, hooked once and marking every owner's site."""
-        if (id(hf_norm), "out") in self.modules:
-            self.modules[(id(hf_norm), "out")][1].add(key)
+        known = self.modules.get((id(hf_norm), "out"))
+        if known is not None and known[0] != ("ln-excluded",):
+            known[1].add(key)
             return
-        self.modules[(id(hf_norm), "out")] = (("ln",), {key})
+        # A real registration upgrades an exclusion marker: a shared norm is one physical
+        # computation, so one admitted owner covers it.
+        self.modules[(id(hf_norm), "out")] = (("ln",), {key} | (known[1] if known else set()))
         bias = bias.detach() if isinstance(bias, torch.Tensor) else None
 
         def module_hook(_: nn.Module, args: Any, y: torch.Tensor) -> Optional[torch.Tensor]:
@@ -492,10 +545,11 @@ class _Installer:
         name = _name(attn)
         if "attn_out:detach" in cells:
             attn_gate = attn._modules.get("gate")
-            if attn_gate is not None:
+            if attn_gate is not None and not self.skip("attn_out:detach", name):
                 self.sites["attn_out:detach"].append(name)
                 self.scale_grad_at(attn, "attn_out:detach", attn_gate, 0.0)
         products = [cell for cell in cells if cell in _ATTENTION_SCALES]
+        products = [cell for cell in products if not self.skip(cell, name)]
         if not products:
             return
         # The product rules share the attention's scale points, so they install as one unit.
@@ -570,15 +624,25 @@ class _Installer:
             shared = id(module) in self.shared_experts
             if gate is None or out is None or shared != (kind == "shared_expert_mlp"):
                 return
+            if self.skip(rule, _name(module)):
+                return
             sites = [
                 (out.hook_in, 0.5, None) if half else (self.activation(module, rule), 0.0, None)
             ]
         else:
-            experts = _experts(module, rule)
-            if not isinstance(module, MoEBridge) or experts is None:
+            if not isinstance(module, MoEBridge) or not _moe_candidate(module):
                 return
             hf: Any = module.original_component
-            hf_experts, shared_gate = _unwrap(experts), hf._modules.get("shared_expert_gate")
+            shared_gate = hf._modules.get("shared_expert_gate")
+            if kind == "shared_expert_out" and shared_gate is None:
+                return
+            # Before _experts, so excluding the block also suppresses its structural refusal.
+            if self.skip(rule, _name(module)):
+                return
+            experts = _experts(module, rule)
+            if experts is None:
+                return
+            hf_experts = _unwrap(experts)
             if kind == "routing":
                 # Router product sum_k w_k E_k(x): halve at the experts output (both
                 # factors), or detach the routing weights (top_k_weights).
@@ -594,7 +658,7 @@ class _Installer:
                 sites = (
                     [(hf_experts, 0.5, 0)] if half else [(self.activation(module, rule), 0.0, None)]
                 )
-            elif shared_gate is not None:  # sigmoid(gate(x)) * shared_expert(x), Qwen2-MoE.
+            else:  # sigmoid(gate(x)) * shared_expert(x), Qwen2-MoE.
                 sites = (
                     [(hf._modules["shared_expert"], 0.5, None), (shared_gate, 0.5, None)]
                     if half
@@ -639,8 +703,19 @@ class _Installer:
         return act
 
     def identity(self, module: nn.Module) -> None:
+        if not isinstance(module, GeneralizedComponent):
+            return
+        dense_like = isinstance(module, (MLPBridge, *_ACTIVATION_COMPONENTS)) or (
+            isinstance(module, MoEBridge) and module.bound_dense
+        )
+        if not dense_like and not _moe_candidate(module):
+            return
+        name = _name(module)
+        # Before _experts, so excluding the component also suppresses its structural refusal.
+        if self.skip("act:identity", name):
+            return
         owner = _activation_owner(module, "act:identity")
-        if owner is None or not isinstance(module, GeneralizedComponent):
+        if owner is None:
             return
         experts = _experts(module, "act:identity")
         if experts is not None:
@@ -650,7 +725,7 @@ class _Installer:
         else:
             detach = "mlp:detach"
         gated = _gate_and_out(module)[0] is not None or experts is not None
-        if detach in self.sites and gated:
+        if detach in self.sites and gated and self.allowed(detach, name):
             return  # That detach rule holds this activation's input constant.
         act = self.activation(module, "act:identity")
         if not (isinstance(act, _TORCH_ACTIVATIONS) or type(act).__name__ in _HF_ACTIVATIONS):
@@ -679,6 +754,8 @@ class _Installer:
         ``grad * y / z``. Fails closed when they do not pair up on a call that needs
         gradients, or when HF computes a loss from ``y`` itself.
         """
+        if self.skip("act:identity", what):  # Filters match the ``what`` shown in sites.
+            return
         raw: list[torch.Tensor] = []
 
         def rewire(y: Any, loss: Any = None) -> Any:
@@ -739,11 +816,15 @@ class _Installer:
             kind, eps, label = type(module).__name__, _eps(module), _name(module, module_name)
             plain_rms = kind.endswith("RMSNorm") and not isinstance(module, nn.RMSNorm)
             if "ln:detach" in self.sites and eps is not None and (plain_rms or kind == "LayerNorm"):
+                if self.skip("ln:detach", label):
+                    continue  # Deliberately excluded: ordinary gradients, no tripwire.
                 bias = getattr(module, "bias", None) if kind == "LayerNorm" else None
                 self.norm_hook(label, module, bias, kind == "LayerNorm", eps, -1)
                 self.sites["ln:detach"].append(label)
                 continue
             if "Norm" in kind and "ln:detach" in self.sites:
+                if self.skip("ln:detach", label):
+                    continue
                 remedy = "Use rules without 'ln:detach'."
             elif _is_activation(module) and acts and id(module) not in known:
                 remedy = _DROP_ACTIVATION_RULES
@@ -821,36 +902,48 @@ def _install(
             raise
 
 
-def _unsupported(model: nn.Module, rules: Collection[LRPRule]) -> list[tuple[str, str, str]]:
+def _unsupported(
+    model: nn.Module,
+    rules: Collection[LRPRule],
+    filters: Optional[dict[LRPRule, NamesFilter]] = None,
+) -> list[tuple[str, str, str]]:
     """``(name, class, reason)`` for components a requested rule cannot cover; each reason
-    names the rules to drop."""
+    names the rules to drop. A refusal is suppressed when every rule that triggers it is
+    filtered to exclude the component: that exclusion is a deliberate one."""
     found: list[tuple[str, str, str]] = []
+    filters = filters or {}
     requested = set(rules)
+
+    def triggered(cells: Collection[LRPRule], name: str) -> bool:
+        return any(_admits(filters.get(cell), name) for cell in requested & set(cells))
+
     # The LN-rule and the Identity-rule act outside token mixers and gated attention outputs.
-    beyond_ln_act = {rule.split(":")[0] for rule in requested} - {"ln", "act"}
+    beyond_ln_act = {rule for rule in requested if rule.split(":")[0] not in ("ln", "act")}
     mixer = "token mixer: use rules without the attention, MLP and MoE rules"
     for module_name, module in model.named_modules():
         name, kind = _name(module, module_name), type(module).__name__
         if isinstance(module, (OpaqueBlockBridge, AltUpBlockBridge)):
             found.append((name, kind, "not supported"))
-        elif isinstance(module, GatedRMSNormBridge) and "ln:detach" in requested:
+        elif isinstance(module, GatedRMSNormBridge) and triggered({"ln:detach"}, name):
             found.append((name, kind, "gated norm: use rules without 'ln:detach'"))
         elif isinstance(module, AttentionBridge) and _gated_attention(module):
             q_gate = getattr(module.config, "gated_q_proj", False)
-            if {"attn_qk:half", "attn_av:half"} & requested:
+            if triggered({"attn_qk:half", "attn_av:half"}, name):
                 found.append(
                     (name, kind, "gated output: use rules without 'attn_qk:half' or 'attn_av:half'")
                 )
-            elif q_gate and "attn_out:detach" in requested:
+            elif q_gate and triggered({"attn_out:detach"}, name):
                 found.append(
                     (name, kind, "gated q projection: use rules without 'attn_out:detach'")
                 )
         elif isinstance(module, _BLOCKS) and beyond_ln_act:
             # Token mixers other than attention: SSM, linear attention, gated convolution.
             found += [
-                (_name(child, f"{module_name}.{key}"), type(child).__name__, mixer)
+                (child_name, type(child).__name__, mixer)
                 for key, child in module.named_children()
                 if isinstance(child, GeneralizedComponent) and not isinstance(child, _BLOCK_PARTS)
+                for child_name in [_name(child, f"{module_name}.{key}")]
+                if triggered(beyond_ln_act, child_name)
             ]
     return found
 
@@ -909,6 +1002,57 @@ def _validated(rules: Optional[Collection[LRPRule]]) -> list[LRPRule]:
     return list(source)
 
 
+def _validated_filters(
+    requested: Collection[LRPRule], filters: Optional[Mapping[str, NamesFilter]]
+) -> dict[LRPRule, NamesFilter]:
+    """One filter per expanded rule; raises ``LRPConfigError`` for an invalid mapping."""
+    if filters is None:
+        return {}
+    if not isinstance(filters, Mapping):
+        raise LRPConfigError(
+            f"filters must be a mapping from rules to names filters, not {type(filters).__name__}."
+        )
+    out: dict[LRPRule, NamesFilter] = {}
+    key_of: dict[LRPRule, str] = {}
+    for key, names_filter in filters.items():
+        prefix, colon, effect = str(key).partition(":")
+        matched = [site for site in _CELLS if site == prefix or site.startswith(prefix + "_")]
+        expanded = [f"{site}:{effect}" for site in matched if effect in _CELLS.get(site, ())]
+        if not colon or not expanded:
+            raise LRPConfigError(
+                f"filters key {key!r} is not a rule (or a site prefix of rules); "
+                f"see the rules for the 'site:effect' grammar."
+            )
+        if (
+            names_filter is not None
+            and not isinstance(names_filter, str)
+            and not callable(names_filter)
+        ):
+            try:
+                names_filter = tuple(names_filter)  # A one-shot iterable must survive reuse.
+            except TypeError:
+                raise LRPConfigError(
+                    f"filters[{key!r}] must be None, a name, a sequence of names or a "
+                    f"callable on names, not {type(names_filter).__name__}."
+                ) from None
+            if not all(isinstance(name, str) for name in names_filter):
+                raise LRPConfigError(f"filters[{key!r}] must contain only component names.")
+        for cell in expanded:
+            if cell not in requested:
+                raise LRPConfigError(
+                    f"filters[{key!r}] covers {cell!r}, which is not in the requested rules; "
+                    "add the rule or drop the filter."
+                )
+            if cell in out:
+                raise LRPConfigError(
+                    f"filters[{key!r}] and filters[{key_of[cell]!r}] both cover {cell!r}; "
+                    "keep one."
+                )
+            out[cell] = names_filter
+            key_of[cell] = str(key)
+    return out
+
+
 def compress_keys(keys: Collection[str]) -> str:
     """Component names with consecutive block indices collapsed into ranges.
 
@@ -943,14 +1087,16 @@ def compress_keys(keys: Collection[str]) -> str:
 class LRPCoverage:
     """What :func:`lrp_rules` would cover, per rule, from :func:`lrp_coverage`.
 
-    ``applied`` maps each surveyed rule to the components it would be installed on, and
-    ``unsupported`` to the components it cannot cover, with the reason. A rule with
-    neither has nothing to act on in this model (harmless). ``lrp_rules`` with the same
-    rules succeeds exactly when ``ok`` holds.
+    ``applied`` maps each surveyed rule to the components it would be installed on,
+    ``unsupported`` to the components it cannot cover, with the reason, and ``excluded``
+    to the components its names filter deliberately deselected. A rule with none of the
+    three has nothing to act on in this model (harmless). ``lrp_rules`` with the same
+    rules and filters succeeds exactly when ``ok`` holds.
     """
 
     applied: dict[LRPRule, list[str]]
     unsupported: dict[LRPRule, dict[str, str]]
+    excluded: dict[LRPRule, list[str]] = field(default_factory=dict)
 
     @property
     def ok(self) -> bool:
@@ -963,7 +1109,9 @@ class LRPCoverage:
         width = max(map(len, self.applied), default=0)
         for rule in self.applied:
             good, bad = self.applied[rule], self.unsupported[rule]
+            out = self.excluded.get(rule, [])
             counts = [f"applied {len(good)}"] * bool(good) + [f"unsupported {len(bad)}"] * bool(bad)
+            counts += [f"excluded {len(out)}"] * bool(out)
             line = f"{rule:{width}s} {', '.join(counts) if counts else 'nothing to act on'}"
             if bad:
                 line += f"   {compress_keys(list(bad))}: {next(iter(bad.values()))}"
@@ -975,7 +1123,7 @@ class LRPCoverage:
     __repr__ = __str__
 
     def detail(self) -> str:
-        """Every applied and unsupported component of every surveyed rule, with reasons."""
+        """Every applied, unsupported and excluded component of every rule, with reasons."""
         lines = []
         for rule in self.applied:
             lines.append(f"{rule}:")
@@ -983,13 +1131,21 @@ class LRPCoverage:
                 lines.append(f"  applied      {compress_keys(self.applied[rule])}")
             for component, reason in self.unsupported[rule].items():
                 lines.append(f"  unsupported  {component}: {reason}")
-            if not self.applied[rule] and not self.unsupported[rule]:
+            if self.excluded.get(rule):
+                lines.append(f"  excluded     {compress_keys(self.excluded[rule])}")
+            if (
+                not self.applied[rule]
+                and not self.unsupported[rule]
+                and not self.excluded.get(rule)
+            ):
                 lines.append(f"  no {_TARGETS[rule]} in this model")
         return "\n".join(lines)
 
 
 def lrp_coverage(
-    model: TransformerBridge, rules: Optional[Collection[LRPRule]] = None
+    model: TransformerBridge,
+    rules: Optional[Collection[LRPRule]] = None,
+    filters: Optional[Mapping[str, NamesFilter]] = None,
 ) -> LRPCoverage:
     """Survey what :func:`lrp_rules` would cover on ``model``, without raising.
 
@@ -1003,18 +1159,21 @@ def lrp_coverage(
             ``"mlp:detach"`` absorbs the gated activations that ``"act:identity"`` would
             otherwise claim). ``None`` surveys every rule separately, so the effects of
             one site can be compared side by side.
+        filters: As for ``lrp_rules``; excluded components are reported per rule.
 
     Returns:
         The per-rule coverage; ``print`` it for a summary, ``.detail()`` for every
-        component, ``.ok`` for whether ``lrp_rules`` with the same rules would install.
+        component, ``.ok`` for whether ``lrp_rules`` with the same arguments would install.
 
     Raises:
         LRPConfigError: ``rules`` is given and empty, unknown, conflicting, or a string
-            instead of a collection.
+            instead of a collection, or ``filters`` is invalid.
     """
     groups = [[rule] for rule in ALL_RULES] if rules is None else [_validated(rules)]
+    cell_filters = _validated_filters([rule for group in groups for rule in group], filters)
     applied: dict[LRPRule, list[str]] = {}
     unsupported: dict[LRPRule, dict[str, str]] = {}
+    excluded: dict[LRPRule, list[str]] = {}
 
     def record(rule: LRPRule, module: nn.Module, error: LRPUnsupportedError) -> None:
         unsupported[rule].setdefault(_name(module), str(error))
@@ -1022,9 +1181,10 @@ def lrp_coverage(
     for group in groups:
         for rule in group:
             unsupported[rule] = {
-                name: f"{kind}: {reason}" for name, kind, reason in _unsupported(model, [rule])
+                name: f"{kind}: {reason}"
+                for name, kind, reason in _unsupported(model, [rule], cell_filters)
             }
-        inst = _Installer(group)
+        inst = _Installer(group, cell_filters)
         try:
             _install(model, inst, group, record)
         finally:
@@ -1034,7 +1194,8 @@ def lrp_coverage(
             # A component can be both installable and structurally refused (a gated
             # attention output installs attention rules that would still be wrong).
             applied[rule] = [name for name in inst.sites[rule] if name not in unsupported[rule]]
-    return LRPCoverage(applied=applied, unsupported=unsupported)
+            excluded[rule] = inst.excluded[rule]
+    return LRPCoverage(applied=applied, unsupported=unsupported, excluded=excluded)
 
 
 # Frames between lrp_rules and its caller: contextlib and runtime type-check wrappers.
@@ -1051,21 +1212,33 @@ def _warn(
     rules: Optional[Collection[LRPRule]],
     requested: list[LRPRule],
     sites: dict[LRPRule, list[str]],
+    excluded: dict[LRPRule, list[str]],
 ) -> None:
-    """Warn about rules of a custom set that found nothing, and float16 under 'ln:detach'."""
+    """Warn about rules of a custom set that found nothing, a filter that excluded every
+    site of a rule, and float16 under 'ln:detach'."""
     # Point the warnings at the caller's with statement.
     frame, stacklevel = sys._getframe(), 1
     while frame.f_back is not None and _internal(frame):
         frame, stacklevel = frame.f_back, stacklevel + 1
-    if frozenset(requested) not in _PRESETS:
-        for rule in requested:
-            if not sites[rule]:
-                warnings.warn(
-                    f"The LRP rule {rule!r} found no {_TARGETS[rule]} in this model, so it has "
-                    "no effect.",
-                    LRPWarning,
-                    stacklevel=stacklevel,
-                )
+    preset = frozenset(requested) in _PRESETS
+    for rule in requested:
+        if sites[rule]:
+            continue
+        if excluded[rule]:  # A filter is custom by definition: warn even for presets.
+            warnings.warn(
+                f"The filter for the LRP rule {rule!r} excluded every one of its "
+                f"{len(excluded[rule])} {_TARGETS[rule]}, so it has no effect. A name it "
+                "admits may be misspelled.",
+                LRPWarning,
+                stacklevel=stacklevel,
+            )
+        elif not preset:
+            warnings.warn(
+                f"The LRP rule {rule!r} found no {_TARGETS[rule]} in this model, so it has "
+                "no effect.",
+                LRPWarning,
+                stacklevel=stacklevel,
+            )
     if "ln:detach" in requested and any(p.dtype == torch.float16 for p in model.parameters()):
         warnings.warn(
             "The LN-rule adds a gradient correction that can overflow in float16 where the "
@@ -1077,7 +1250,9 @@ def _warn(
 
 @contextmanager
 def lrp_rules(
-    model: TransformerBridge, rules: Optional[Collection[LRPRule]] = None
+    model: TransformerBridge,
+    rules: Optional[Collection[LRPRule]] = None,
+    filters: Optional[Mapping[str, NamesFilter]] = None,
 ) -> Iterator[dict[LRPRule, list[str]]]:
     """Use LRP rules in every backward pass through ``model`` inside the ``with`` block.
 
@@ -1092,13 +1267,22 @@ def lrp_rules(
             ``shared_expert_out``, ``shared_expert_mlp``; effects: ``half``, ``detach``,
             ``identity``. ``None`` means the default set. A rule whose operation the model
             lacks has an empty site list; every component that has it gets the rule or raises.
+        filters: Per-rule names filters over the component names that ``sites`` lists
+            (TL's ``names_filter`` convention: a name, a sequence of names, or a predicate;
+            keys are rules or site prefixes of rules in the set). A rule applies only to
+            the components its filter admits; an excluded component keeps its ordinary
+            gradients, deliberately — even one the rule would otherwise refuse. Any
+            filtered rule set is an ablation configuration: conservation claims no longer
+            apply.
 
     Yields:
         A mapping from each rule to the components it was installed on.
 
     Raises:
         LRPConfigError: Empty, unknown or conflicting rules, a string instead of a
-            collection, or a module in training mode (a ``ValueError``).
+            collection, an invalid ``filters`` mapping (an unknown key, a key covering a
+            rule not in the set, two keys covering one rule, a non-name value), or a
+            module in training mode (a ``ValueError``).
         LRPUnsupportedError: A rule meets a component it does not support; the message names
             the rules to drop (a ``NotImplementedError``).
         LRPRuntimeError: Nested use, or a forward that needs gradients bypassed a rule (a
@@ -1106,9 +1290,11 @@ def lrp_rules(
 
     Warns:
         LRPWarning: A rule of a custom rule set (not one of the documented presets) found
-            nothing to act on, or the LN-rule is requested on a float16 model.
+            nothing to act on, a filter excluded every component of its rule, or the
+            LN-rule is requested on a float16 model.
     """
     requested = _validated(rules)
+    cell_filters = _validated_filters(requested, filters)
     keys = {id(model), id(model.original_model)}
     if keys & _ACTIVE:
         raise LRPRuntimeError(
@@ -1119,18 +1305,18 @@ def lrp_rules(
         require_eval_mode(model, operation="lrp_rules")
     except ValueError as error:
         raise LRPConfigError(str(error)) from error
-    unsupported = _unsupported(model, requested)
+    unsupported = _unsupported(model, requested, cell_filters)
     if unsupported:
         raise LRPUnsupportedError(
             f"LRP rules {requested} cannot cover: "
             + "; ".join(f"{name} ({kind}): {reason}" for name, kind, reason in unsupported)
         )
 
-    inst = _Installer(requested)
+    inst = _Installer(requested, cell_filters)
     _ACTIVE.update(keys)
     try:
         _install(model, inst, requested)
-        _warn(model, rules, requested, inst.sites)
+        _warn(model, rules, requested, inst.sites, inst.excluded)
         yield inst.sites
     finally:
         _ACTIVE.difference_update(keys)

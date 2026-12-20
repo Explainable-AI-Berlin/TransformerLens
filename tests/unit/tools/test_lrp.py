@@ -215,7 +215,12 @@ def _tokens(seed: int = 0) -> torch.Tensor:
 
 
 def _input_grad(
-    model: TransformerBridge, rules: Any, fwd_hooks: tuple = (), target: int = 7, **kwargs: Any
+    model: TransformerBridge,
+    rules: Any,
+    fwd_hooks: tuple = (),
+    target: int = 7,
+    filters: Any = None,
+    **kwargs: Any,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """(residual input, its gradient, target logit).
 
@@ -226,7 +231,7 @@ def _input_grad(
     if rules == "plain":
         ctx: Any = contextlib.nullcontext()
     else:
-        ctx = lrp_rules(model, None if rules == "all" else rules)
+        ctx = lrp_rules(model, None if rules == "all" else rules, filters=filters)
     with ctx, model.hooks(fwd_hooks=hooks):
         logit = model(kwargs.pop("tokens", _tokens()), **kwargs)[0, -1, target]
         (grad,) = torch.autograd.grad(logit, store["x"])
