@@ -27,15 +27,13 @@ from transformer_lens.model_bridge import TransformerBridge  # noqa: E402
 from transformer_lens.tools.analysis import lrp_rules  # noqa: E402
 
 # Label -> rules for lrp_rules ("plain" means no rules) and a fixed colour per series.
-_CP_LRP = ["ln:detach", "attn_av:detach", "attn_out:detach", "mlp:detach", "routing:detach"]
-_CP_LRP += ["expert_mlp:detach", "shared_expert:detach", "act:identity"]
-_ATTN_LRP = ["ln:detach", "attn:half", "mlp:half", "routing:half", "expert_mlp:half"]
-_ATTN_LRP += ["shared_expert:half", "act:identity"]
+_RELP_AH = ["ln:detach", "attn_av:detach", "attn_out:detach", "mlp:half", "routing:half"]
+_RELP_AH += ["expert_mlp:half", "shared_expert:half", "act:identity"]
 SERIES: dict[str, tuple[Any, str]] = {
     "gradient x input": ("plain", "#2a78d6"),
-    "default (RelP, AH-rule)": (None, "#eb6834"),
-    "CP-LRP": (_CP_LRP, "#1baf7a"),
-    "AttnLRP": (_ATTN_LRP, "#eda100"),
+    "RelP (AH-rule)": (_RELP_AH, "#eb6834"),
+    "CP-LRP": ("cplrp", "#1baf7a"),
+    "AttnLRP (default)": (None, "#eda100"),
 }
 _NAMES = ["Mary", "John", "Tom", "James", "Dan", "Sid", "Amy", "Martin", "Anna", "Paul"]
 _PLACES = ["shops", "park", "school", "station", "office", "market"]

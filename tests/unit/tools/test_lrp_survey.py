@@ -47,7 +47,7 @@ def test_survey_collects_unsupported_components_instead_of_raising() -> None:
     model = _native()  # Its MLP calls the activation as a function: identity raises on entry.
     coverage = lrp_coverage(model, DEFAULT_RULES)
     assert not coverage.ok
-    assert coverage.applied["ln:detach"] and len(coverage.applied["attn_av:detach"]) == 2
+    assert coverage.applied["ln:detach"] and len(coverage.applied["attn_av:half"]) == 2
     assert set(coverage.unsupported["act:identity"]) == {"blocks.0.mlp", "blocks.1.mlp"}
     assert "no activation module" in coverage.unsupported["act:identity"]["blocks.0.mlp"]
     assert "unsupported" in str(coverage) and "blocks.0.mlp" in coverage.detail()

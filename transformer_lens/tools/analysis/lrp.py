@@ -111,30 +111,24 @@ _UNDEFINED = {
 ALL_RULES: tuple[LRPRule, ...] = tuple(
     f"{site}:{effect}" for site, effects in _CELLS.items() for effect in effects
 )
-DEFAULT_RULES: tuple[LRPRule, ...] = (
-    "ln:detach",
-    "attn_av:detach",
-    "attn_out:detach",
-    "mlp:half",
-    "routing:half",
-    "expert_mlp:half",
-    "shared_expert_out:half",
-    "shared_expert_mlp:half",
-    "act:identity",
-)
 _HALF_PRODUCTS: tuple[str, ...] = ("mlp", "routing", "expert_mlp", "shared_expert_out")
 _HALF_PRODUCTS = tuple(f"{site}:half" for site in (*_HALF_PRODUCTS, "shared_expert_mlp"))
 _DETACH_PRODUCTS: tuple[str, ...] = ("mlp", "routing", "expert_mlp", "shared_expert_out")
 _DETACH_PRODUCTS = tuple(
     f"{site}:detach" for site in (*_DETACH_PRODUCTS, "shared_expert_mlp", "attn_out")
 )
-# The lrp.md presets fit any model, so a rule of theirs that finds nothing is not warned about.
-_PRESETS: tuple[frozenset[LRPRule], ...] = (
-    frozenset(DEFAULT_RULES),
-    frozenset({"ln:detach", "act:identity", *_HALF_PRODUCTS}),
-    frozenset({"ln:detach", "attn_qk:half", "attn_av:half", "act:identity", *_HALF_PRODUCTS}),
-    frozenset({"ln:detach", "attn_av:detach", "act:identity", *_DETACH_PRODUCTS}),
-)
+# The literature rule sets, by name; ``rules`` takes the name in place of the list.
+PRESETS: dict[str, tuple[LRPRule, ...]] = {
+    # Rezaei Jafari et al. (2025): plain attention gradients.
+    "relp": ("ln:detach", *_HALF_PRODUCTS, "act:identity"),
+    # Achtibat et al. (2024), as in LXT: the uniform rule on both attention products.
+    "attnlrp": ("ln:detach", "attn_qk:half", "attn_av:half", *_HALF_PRODUCTS, "act:identity"),
+    # Ali et al. (2022), as in LXT: constant pattern and gates.
+    "cplrp": ("ln:detach", "attn_av:detach", *_DETACH_PRODUCTS, "act:identity"),
+}
+DEFAULT_RULES: tuple[LRPRule, ...] = PRESETS["attnlrp"]
+# The presets fit any model, so a rule of theirs that finds nothing is not warned about.
+_PRESETS: tuple[frozenset[LRPRule], ...] = tuple(frozenset(rules) for rules in PRESETS.values())
 # What each rule acts on, for messages.
 _SITE_TARGETS: dict[str, str] = {
     "ln": "normalization layers",
@@ -951,9 +945,11 @@ def _unsupported(
 def _validated(rules: Optional[Collection[LRPRule]]) -> list[LRPRule]:
     """The expanded ``site:effect`` rules; raises ``LRPConfigError`` for an invalid set."""
     if isinstance(rules, str):
+        if rules in PRESETS:
+            return list(PRESETS[rules])
         raise LRPConfigError(
-            f"rules must be a collection of rule names, not the string {rules!r}; "
-            f"for a single rule pass [{rules!r}]."
+            f"rules must be a preset name from {tuple(PRESETS)} or a collection of rule "
+            f"names, not the string {rules!r}; for a single rule pass [{rules!r}]."
         )
     requested: list[LRPRule] = list(dict.fromkeys(DEFAULT_RULES if rules is None else rules))
     if not requested:
@@ -1229,10 +1225,10 @@ def lrp_coverage(
 
     Args:
         model: The ``TransformerBridge`` to survey.
-        rules: A rule set, surveyed together exactly as ``lrp_rules`` would apply it (so
-            ``"mlp:detach"`` absorbs the gated activations that ``"act:identity"`` would
-            otherwise claim). ``None`` surveys every rule separately, so the effects of
-            one site can be compared side by side.
+        rules: A rule set or preset name, surveyed together exactly as ``lrp_rules`` would
+            apply it (so ``"mlp:detach"`` absorbs the gated activations that
+            ``"act:identity"`` would otherwise claim). ``None`` surveys every rule
+            separately, so the effects of one site can be compared side by side.
         filters: As for ``lrp_rules``; excluded components are reported per rule.
 
     Returns:
@@ -1344,8 +1340,10 @@ def lrp_rules(
             (``"attn:half"``, ``"shared_expert:half"``). Sites: ``ln``, ``act``, ``mlp``,
             ``attn_qk``, ``attn_av``, ``attn_out``, ``routing``, ``expert_mlp``,
             ``shared_expert_out``, ``shared_expert_mlp``; effects: ``half``, ``detach``,
-            ``identity``. ``None`` means the default set. A rule whose operation the model
-            lacks has an empty site list; every component that has it gets the rule or raises.
+            ``identity``. A preset name selects its documented list: ``"relp"``,
+            ``"attnlrp"`` or ``"cplrp"``; ``None`` means ``"attnlrp"``. A rule whose
+            operation the model lacks has an empty site list; every component that has it
+            gets the rule or raises.
         filters: Per-rule names filters over the component names that ``sites`` lists
             (TL's ``names_filter`` convention: a name, a sequence of names, or a predicate;
             keys are rules or site prefixes of rules in the set). A rule applies only to

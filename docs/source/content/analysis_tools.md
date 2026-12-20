@@ -230,11 +230,10 @@ API: {func}`~transformer_lens.tools.analysis.attribution_patching.faithfulness`.
 gradients, `run_with_cache(..., incl_bwd=True)`, backward hooks and `attribution_patch` all
 use LRP rules, spelled `site:effect` (`ln:detach` is the LN-rule, `attn_av:detach` the
 AH-rule, `mlp:half` the uniform rule on gated MLPs, `act:identity` the Identity-rule); the
-default is RelP with the AH-rule, and the AttnLRP and LXT CP-LRP presets are documented rule
-lists. With the default rules or CP-LRP, the input relevance of a dense bias-free model sums
-to the explained logit; biases, the MoE router under `routing:half` and AttnLRP's softmax
-rule absorb part of it. See [LRP rules](lrp.md) for the rule matrix, recipes, preset choice
-and the support table.
+presets `"attnlrp"` (the default), `"relp"` and `"cplrp"` name the literature rule sets.
+With `"cplrp"`, the input relevance of a bias-free model sums to the explained logit;
+biases, the MoE router under `routing:half` and AttnLRP's softmax rule absorb part of it.
+See [LRP rules](lrp.md) for the rule matrix, recipes, preset choice and the support table.
 
 API: {func}`~transformer_lens.tools.analysis.lrp.lrp_rules`.
 

@@ -14,6 +14,7 @@ from torch import nn
 
 from tests.unit.tools.test_lrp import (
     _CP_LRP,
+    _RELP_AH,
     _VOCAB,
     _bridge,
     _divide_gradient,
@@ -77,11 +78,11 @@ def _per_layer(model: TransformerBridge, point: str, fn: Callable[..., Any]) -> 
     return tuple((f"blocks.{i}.attn.{point}", fn) for i in range(len(model.blocks)))
 
 
-@pytest.mark.parametrize("rules", [None, _CP_LRP])
+@pytest.mark.parametrize("rules", [_RELP_AH, _CP_LRP])
 @pytest.mark.parametrize("arch", _FAMILIES)
 def test_rebuilt_attention_families_conserve_the_logit(arch: str, rules: Any) -> None:
     model = _family_bridge(arch, bias_free=True)
-    x, grad, logit = _input_grad(model, "all" if rules is None else rules)
+    x, grad, logit = _input_grad(model, rules)
     torch.testing.assert_close((x * grad).sum(), logit, rtol=1e-6, atol=1e-7)
     tokens = _tokens()
     plain = model(tokens)

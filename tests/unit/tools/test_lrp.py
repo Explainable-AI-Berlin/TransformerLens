@@ -30,7 +30,7 @@ from transformer_lens.tools.analysis import (
     attribution_patch,
     lrp_rules,
 )
-from transformer_lens.tools.analysis.lrp import DEFAULT_RULES, LRPRule
+from transformer_lens.tools.analysis.lrp import LRPRule
 
 _VOCAB = 50
 _DIMS: dict[str, Any] = dict(
@@ -180,6 +180,10 @@ _CP_LRP: list[LRPRule] = ["ln:detach", "attn_av:detach", "attn_out:detach", "mlp
 _CP_LRP += ["routing:detach", "expert_mlp:detach", "shared_expert:detach", "act:identity"]
 _MOE_HALF: list[LRPRule] = ["mlp:half", "routing:half", "expert_mlp:half"]
 _MOE_HALF += ["shared_expert:half", "act:identity"]
+# RelP with the AH-rule: the conserving configuration (the attnlrp default is not).
+_RELP_AH: list[LRPRule] = ["ln:detach", "attn_av:detach", "attn_out:detach", "mlp:half"]
+_RELP_AH += ["routing:half", "expert_mlp:half", "shared_expert_out:half"]
+_RELP_AH += ["shared_expert_mlp:half", "act:identity"]
 
 
 def _bridge(
@@ -243,9 +247,9 @@ _CONSERVATION_ARCHS += ["bert", "roberta"]
 
 
 @pytest.mark.parametrize("arch", _CONSERVATION_ARCHS)
-def test_all_rules_conserve_the_logit(arch: str) -> None:
+def test_relp_with_ah_rule_conserves_the_logit(arch: str) -> None:
     model = _bridge(arch, bias_free=True)
-    x, grad, logit = _input_grad(model, "all")
+    x, grad, logit = _input_grad(model, _RELP_AH)
     # HF RMSNorm computes in float32 even for a float64 model.
     torch.testing.assert_close((x * grad).sum(), logit, rtol=1e-6, atol=1e-7)
     x, grad, logit = _input_grad(model, "plain")
@@ -253,12 +257,12 @@ def test_all_rules_conserve_the_logit(arch: str) -> None:
 
 
 @pytest.mark.parametrize("arch", ["t5", "bart"])
-def test_all_rules_conserve_the_logit_of_encoder_decoders(arch: str) -> None:
+def test_relp_with_ah_rule_conserves_the_logit_of_encoder_decoders(arch: str) -> None:
     model = _bridge(arch, bias_free=True)
     names = ["encoder_blocks.0.hook_in", "decoder_blocks.0.hook_in"]
     store: dict[str, torch.Tensor] = {}
     keep = [(name, lambda t, hook: store.update({hook.name: t})) for name in names]
-    with lrp_rules(model), model.hooks(fwd_hooks=keep):
+    with lrp_rules(model, _RELP_AH), model.hooks(fwd_hooks=keep):
         logit = model(_tokens(0), decoder_input=_tokens(1))[0, -1, 7]
         grads = torch.autograd.grad(logit, [store[name] for name in names])
     relevance = sum((store[name] * grad).sum() for name, grad in zip(names, grads))
@@ -268,8 +272,8 @@ def test_all_rules_conserve_the_logit_of_encoder_decoders(arch: str) -> None:
 @pytest.mark.parametrize("arch", ["llama", "gemma2", "gpt2"])
 def test_dropping_any_rule_breaks_conservation(arch: str) -> None:
     model = _bridge(arch, bias_free=True)
-    with lrp_rules(model) as sites:
-        used = [rule for rule in DEFAULT_RULES if sites[rule]]
+    with lrp_rules(model, _RELP_AH) as sites:
+        used = [rule for rule in _RELP_AH if sites[rule]]
     for dropped in used:
         x, grad, logit = _input_grad(model, [rule for rule in used if rule != dropped])
         assert abs((x * grad).sum() - logit) > 1e-5, dropped
@@ -623,7 +627,7 @@ def test_softcap_bypasses_raise() -> None:
 def test_final_softcap_gets_the_identity_rule() -> None:
     # A small cap so that tanh is far from linear on these logits.
     model = _bridge("gemma2", bias_free=True, final_logit_softcapping=0.1)
-    x, grad, logit = _input_grad(model, "all")
+    x, grad, logit = _input_grad(model, _RELP_AH)
     torch.testing.assert_close((x * grad).sum(), logit, rtol=1e-6, atol=1e-7)
     x, grad, logit = _input_grad(model, ["ln:detach", "attn_av:detach", "mlp:half"])
     assert abs((x * grad).sum() - logit) > 1e-4
@@ -684,7 +688,7 @@ def _reference_grads(
 _GATED = ("hook_attn_in", "_input", "hook_result", "hook_mlp_in")
 
 
-@pytest.mark.parametrize("rules", [None, _ATTN_LRP])
+@pytest.mark.parametrize("rules", [None, _CP_LRP])
 @pytest.mark.parametrize("arch", ["gpt2", "llama", "gptj", "qwen2_moe"])
 @pytest.mark.parametrize("norm_internals", [True, False])
 def test_cached_gradients_are_the_lrp_gradients(
@@ -730,7 +734,7 @@ def test_cached_gradients_are_the_lrp_gradients(
 
 
 # gpt2: python-path LayerNorm; neox: native-path LayerNorm; llama: native RMSNorm (float32 in HF).
-@pytest.mark.parametrize("rules", [None, _ATTN_LRP])
+@pytest.mark.parametrize("rules", [_RELP_AH, None])
 @pytest.mark.parametrize("arch, atol", [("gpt2", 1e-12), ("neox", 1e-12), ("llama_mha", 1e-7)])
 def test_relp_edge_scores_add_up_to_node_scores(arch: str, atol: float, rules: Any) -> None:
     # Edge sweeps normalise per-head residual copies through the raw HF ln1 module.
@@ -745,7 +749,8 @@ def test_relp_edge_scores_add_up_to_node_scores(arch: str, atol: float, rules: A
     for node, score in nodes.node_scores.items():
         assert edges.node_scores[node] == pytest.approx(score, abs=atol)
     qk = [s for (_, r), s in edges.edge_scores.items() if r.kind in ("q_input", "k_input")]
-    assert qk and all(score == 0 for score in qk) == (rules is None)
+    # The AH-rule zeroes the q and k edges; the attnlrp default (None) halves them.
+    assert qk and all(score == 0 for score in qk) == (rules is _RELP_AH)
 
 
 @pytest.mark.parametrize(
@@ -769,6 +774,17 @@ def test_training_mode_raises() -> None:
     with pytest.raises(ValueError, match="evaluation mode"):
         with lrp_rules(model):
             pass
+
+
+def test_preset_names_select_their_rule_lists() -> None:
+    model = _bridge("llama")
+    _, by_name, _ = _input_grad(model, "attnlrp")
+    _, by_default, _ = _input_grad(model, "all")
+    assert torch.equal(by_name, by_default)
+    with lrp_rules(model, "relp") as sites:
+        assert "attn_av:half" not in sites and sites["mlp:half"]
+    with lrp_rules(model, "cplrp") as sites:
+        assert sites["attn_av:detach"] and sites["mlp:detach"]
 
 
 def test_duplicate_rules_apply_once() -> None:
@@ -881,9 +897,7 @@ def test_bypassed_sites_raise_during_forward() -> None:
 def test_yields_the_components_each_rule_covers() -> None:
     with lrp_rules(_bridge("llama")) as sites:
         assert "ln_final" in sites["ln:detach"]
-        assert all(
-            site.startswith("blocks.") for site in sites["mlp:half"] + sites["attn_av:detach"]
-        )
+        assert all(site.startswith("blocks.") for site in sites["mlp:half"] + sites["attn_av:half"])
     with lrp_rules(_bridge("gpt2"), ["ln:detach", "mlp:half"]) as sites:
         assert sites["mlp:half"] == []  # No gated MLP: the rule has nothing to act on.
 
@@ -920,7 +934,7 @@ def _lxt_cp_twin(arch: str) -> nn.Module:
 
 @pytest.mark.parametrize("arch", ["llama", "gpt2"])
 def test_lxt_cp_lrp_preset_matches_lxt(arch: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    _, grad, _ = _input_grad(_bridge(arch, _attn_implementation="eager"), _CP_LRP)
+    _, grad, _ = _input_grad(_bridge(arch, _attn_implementation="eager"), "cplrp")
     twin = _lxt_cp_twin(arch)
     softmax = torch.nn.functional.softmax
     monkeypatch.setattr(torch.nn.functional, "softmax", lambda *a, **k: softmax(*a, **k).detach())
@@ -933,7 +947,7 @@ def test_lxt_cp_lrp_preset_matches_lxt(arch: str, monkeypatch: pytest.MonkeyPatc
 def test_constant_gates_conserve_relevance_on_moe(arch: str) -> None:
     # Constant routing weights and gates leave every MoE block linear in its input.
     model = _bridge(arch, bias_free=True, _experts_implementation="eager")
-    x, grad, logit = _input_grad(model, _CP_LRP)
+    x, grad, logit = _input_grad(model, "cplrp")
     torch.testing.assert_close((x * grad).sum(), logit, rtol=1e-6, atol=1e-7)
     x, grad, logit = _input_grad(model, "all")
     assert abs((x * grad).sum() - logit) > 1e-5  # The Half-rule lets the router absorb some.
@@ -1007,7 +1021,7 @@ def test_padded_batches() -> None:
     last = torch.tensor([5, 3])
     store: dict[str, torch.Tensor] = {}
     keep = [("blocks.0.hook_in", lambda t, hook: store.update(x=t))]
-    with lrp_rules(model), model.hooks(fwd_hooks=keep):
+    with lrp_rules(model, _RELP_AH), model.hooks(fwd_hooks=keep):
         logits = model(tokens, attention_mask=mask)[torch.arange(2), last, 7]
         (grad,) = torch.autograd.grad(logits.sum(), store["x"])
     relevance = (store["x"] * grad).sum(-1)
@@ -1049,7 +1063,7 @@ def test_vision_language_model() -> None:
             (grad,) = torch.autograd.grad(logit, pixels)
     finally:
         jaxtyping.config.update("jaxtyping_disable", False)
-    assert any(site.startswith("vision_encoder") for site in sites["attn_av:detach"])
+    assert any(site.startswith("vision_encoder") for site in sites["attn_av:half"])
     assert "vision_projector" in sites["act:identity"] and torch.isfinite(grad).all()
 
 
@@ -1064,11 +1078,9 @@ def test_constant_gate_on_gated_attention_outputs() -> None:
         (grad,) = torch.autograd.grad(logit, store["x"])
     assert any(site.endswith("attn") for site in sites["attn_out:detach"])
     torch.testing.assert_close((store["x"] * grad).sum(), logit.detach(), rtol=1e-6, atol=1e-7)
-    # The default covers the output gate too; the uniform attention rules refuse it.
-    with lrp_rules(model) as sites:
-        assert any(site.endswith("attn") for site in sites["attn_out:detach"])
+    # The attnlrp default uses the uniform attention rules, which refuse the gate.
     with pytest.raises(NotImplementedError, match="gated output"):
-        with lrp_rules(model, ["attn:half"]):
+        with lrp_rules(model):
             pass
 
 

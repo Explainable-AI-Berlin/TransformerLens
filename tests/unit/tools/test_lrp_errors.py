@@ -52,6 +52,7 @@ def _enter(model: TransformerBridge, rules: Any = None) -> None:
         ("ln", r"not the string 'ln'; for a single rule pass \['ln'\]"),
         ((), "nonempty.*pass None for the default"),
         (["ln:detach", "softmax"], "unknown rule 'softmax'"),
+        ("cp-lrp", r"preset name from \('relp', 'attnlrp', 'cplrp'\)"),
         (["ah"], "unknown rule 'ah'"),  # Pre-grammar names are not aliased.
         (["ln:freeze"], "unknown rule 'ln:freeze'"),
         (["attn_qk:detach"], "QK\\^T is symmetric"),
@@ -201,39 +202,7 @@ def test_explicit_rule_without_sites_warns() -> None:
 
 @pytest.mark.parametrize(
     "rules",
-    [
-        None,
-        # RelP
-        [
-            "ln:detach",
-            "act:identity",
-            "mlp:half",
-            "routing:half",
-            "expert_mlp:half",
-            "shared_expert:half",
-        ],
-        # AttnLRP
-        [
-            "ln:detach",
-            "attn:half",
-            "mlp:half",
-            "routing:half",
-            "expert_mlp:half",
-            "shared_expert:half",
-            "act:identity",
-        ],
-        # CP-LRP, which the docs recommend for GPT-2
-        [
-            "ln:detach",
-            "attn_av:detach",
-            "attn_out:detach",
-            "mlp:detach",
-            "routing:detach",
-            "expert_mlp:detach",
-            "shared_expert:detach",
-            "act:identity",
-        ],
-    ],
+    [None, "relp", "attnlrp", "cplrp"],  # cplrp is what the docs recommend for GPT-2.
 )
 def test_documented_presets_do_not_warn_on_models_lacking_an_operation(rules: Any) -> None:
     assert not _lrp_warnings(_bridge("gpt2"), rules)  # No gated MLP for 'half' or 'gate'.

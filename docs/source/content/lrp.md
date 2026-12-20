@@ -50,9 +50,9 @@ AttnLRP's softmax rule), `shared_expert:half` is `shared_expert_out:half` +
 routing weights keep their plain gradients under `routing:half`, as the attention softmax does
 under `attn_qk:half`; under `routing:detach` the router carries no gradient at all.
 
-`lrp_rules(model)` uses `["ln:detach", "attn_av:detach", "attn_out:detach", "mlp:half",
-"routing:half", "expert_mlp:half", "shared_expert:half", "act:identity"]`. On a dense model
-without biases that is complete: the input relevance sums to the explained logit. An explicit
+`lrp_rules(model)` uses the `"attnlrp"` preset, `["ln:detach", "attn:half", "mlp:half",
+"routing:half", "expert_mlp:half", "shared_expert:half", "act:identity"]`; a preset name
+can be passed in place of a rule list (see [Presets](#presets)). An explicit
 list such as `lrp_rules(model, ["ln:detach", "attn_av:detach"])` uses only those rules. Two
 effects on one site conflict (`mlp:half` with `mlp:detach`), a rule selected twice is an
 error, and `attn_av:detach` with `attn_qk:half` is refused as inert (a detached pattern
@@ -113,23 +113,26 @@ stay visible in `lrp_coverage(...).excluded`.
 
 ## Presets
 
-Writing `PRODUCTS_HALF` for `["mlp:half", "routing:half", "expert_mlp:half",
-"shared_expert:half"]` and `PRODUCTS_DETACH` for the same sites with `:detach`:
+The literature rule sets have names: `rules` takes the name in place of the list
+(`lrp_rules(model, "cplrp")`), and `None` means `"attnlrp"`. Writing `PRODUCTS_HALF` for
+`["mlp:half", "routing:half", "expert_mlp:half", "shared_expert:half"]` and
+`PRODUCTS_DETACH` for the same sites with `:detach`:
 
-| Preset | `rules=` | Attention | Products |
+| Preset | Expands to | Attention | Products |
 |---|---|---|---|
-| RelP with the AH-rule (default) | `None`, that is `["ln:detach", "attn_av:detach", "attn_out:detach", *PRODUCTS_HALF, "act:identity"]` | Constant pattern | Uniform rule |
-| RelP (paper default) | `["ln:detach", *PRODUCTS_HALF, "act:identity"]` | Plain gradient | Uniform rule |
-| AttnLRP (as in LXT) | `["ln:detach", "attn:half", *PRODUCTS_HALF, "act:identity"]` | Uniform rule | Uniform rule |
-| CP-LRP (as in LXT) | `["ln:detach", "attn_av:detach", "attn_out:detach", *PRODUCTS_DETACH, "act:identity"]` | Constant pattern | Constant gates |
+| `"attnlrp"` (the default; Achtibat et al. 2024, as in LXT) | `["ln:detach", "attn:half", *PRODUCTS_HALF, "act:identity"]` | Uniform rule | Uniform rule |
+| `"relp"` (Rezaei Jafari et al. 2025) | `["ln:detach", *PRODUCTS_HALF, "act:identity"]` | Plain gradient | Uniform rule |
+| `"cplrp"` (Ali et al. 2022, as in LXT) | `["ln:detach", "attn_av:detach", "attn_out:detach", *PRODUCTS_DETACH, "act:identity"]` | Constant pattern | Constant gates |
 
-The default and CP-LRP conserve relevance exactly on dense models without biases (CP-LRP also
-on MoE models). Which preset explains best depends on the model:
+CP-LRP conserves relevance exactly on models without biases, MoE included; so does the
+unnamed RelP-with-AH-rule configuration (`"relp"` plus `"attn_av:detach"` and
+`"attn_out:detach"`) on dense models. The default does not: AttnLRP's softmax rule has a
+bias term. Which preset explains best depends on the model:
 [A Close Look at Decomposition-based XAI-Methods for Transformer Language Models](https://arxiv.org/abs/2502.15886)
 (Table 2, mean reciprocal rank) puts AttnLRP ahead of CP-LRP on Llama-3.2-1B (0.814 vs 0.533)
 and BERT-base (0.705 vs 0.637), and CP-LRP ahead on GPT-2 small (0.706 vs 0.634) and GPT-2 XL;
 [MambaLRP](https://arxiv.org/abs/2406.07592) found the Half-rule more faithful than a constant
-gate. So start with AttnLRP for rotary, gated decoders and with the default or CP-LRP for GPT-2.
+gate. So start with the default for rotary, gated decoders and with `"cplrp"` for GPT-2.
 
 ## Token attribution
 
@@ -329,7 +332,7 @@ code keeps working. Each message names the component and the rules to drop.
 
 | Class | Builtin | Raised for |
 |---|---|---|
-| `LRPConfigError` | `ValueError` | An empty or unknown rule, a string instead of a list (`rules="ln:detach"`; pass `["ln:detach"]`), two effects on one site (`mlp:half` and `mlp:detach`), a rule selected twice, an undefined cell (`attn_qk:detach`), the inert pair `attn_av:detach` + `attn_qk:half`, an invalid `filters` mapping, or a module in training mode. On entry. |
+| `LRPConfigError` | `ValueError` | An empty or unknown rule, a string that is not a preset name (`rules="ln:detach"`; pass `["ln:detach"]`), two effects on one site (`mlp:half` and `mlp:detach`), a rule selected twice, an undefined cell (`attn_qk:detach`), the inert pair `attn_av:detach` + `attn_qk:half`, an invalid `filters` mapping, or a module in training mode. On entry. |
 | `LRPUnsupportedError` | `NotImplementedError` | A requested rule meets a component it cannot cover. On entry. |
 | `LRPRuntimeError` | `RuntimeError` | A forward that needs gradients bypassed a rule, or `lrp_rules` is already active on the model. |
 
@@ -349,9 +352,10 @@ nothing else absorbs relevance:
   passes it on with its plain gradient, as in AttnLRP, so only CP-LRP (`routing:detach`)
   conserves relevance on MoE.
 - AttnLRP's softmax rule is not conservative (it has a bias term), and the attention-logit
-  softcap (Gemma 2) sits on that path; under `attn_av:detach` both get zero gradient. The RelP
-  preset keeps the plain attention gradient. So on dense models only the default and CP-LRP
-  conserve relevance exactly.
+  softcap (Gemma 2) sits on that path; under `attn_av:detach` both get zero gradient. The
+  `"relp"` preset keeps the plain attention gradient. So the `"attnlrp"` default does not
+  conserve exactly: on dense models only `"cplrp"` and RelP with the AH-rule (`"relp"` plus
+  `attn_av:detach` and `attn_out:detach`) do.
 - HF RMSNorm computes in float32 even in a float64 model, so conservation holds there to about
   `1e-7` relative.
 - For ReLU, the Identity-rule gives the ordinary gradient (`relu(x) / x = relu'(x)`). Where an
