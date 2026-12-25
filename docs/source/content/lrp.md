@@ -1,140 +1,22 @@
-# LRP Rules
+# Layer-wise Relevance Propagation (LRP)
 
-Layer-wise relevance propagation (LRP) explains an output by distributing it over the inputs
-and intermediate activations, so that the relevance at each layer sums to the explained value.
-For transformers this is usually computed as a modified gradient times the input: the forward
-pass stays the same, and the backward pass through some nonlinear operations is replaced.
+Layer-wise relevance propagation (LRP) decomposes a model output — such as a target logit or a
+logit difference — across input tokens and intermediate activations. In a transformer, LRP is
+computed via a modified backward pass: the forward pass is unchanged, while gradients through
+nonlinearities (normalization scales, attention products, gated MLPs/MoEs, and elementwise
+activations) are replaced by local propagation rules so that `activation * gradient` at a hook
+point equals its relevance.
 
-`lrp_rules(model)` is a context manager that installs these replacements on a
-`TransformerBridge`. Inside the block, every gradient that TransformerLens or PyTorch computes
-through the model is an LRP gradient, so `activation * gradient` at a hook point is its
-relevance (with the exceptions listed under [Relevance at hook points](#relevance-at-hook-points)).
-Nothing else changes: the forward outputs are bit-identical, and the rules are removed when
-the block exits.
+{func}`~transformer_lens.tools.analysis.lrp.lrp_rules` is a context manager that installs these
+gradient rules on a `TransformerBridge`:
 
-A rule is spelled `site:effect`: the site names the treated operation, echoing the component
-paths of the coverage report (`blocks.3.mlp` → `mlp`), and the effect names the gradient
-surgery. `ln:detach` is the LN-rule, `attn_av:detach` the AH-rule of conservative propagation
-(CP-LRP, Ali et al., 2022), `attn:half` AttnLRP's uniform rule on both attention products
-(Achtibat et al., 2024), and the `:detach` effects on products are CP-LRP's constant gates.
+- **Bit-identical forward pass:** Forward logits and cached activations are unchanged (`torch.equal`).
+- **Standard autograd & hooks:** Inside `with lrp_rules(model):`, any gradient computed by
+  PyTorch or TransformerLens (`torch.autograd.grad`, `.backward()`, `run_with_cache(..., incl_bwd=True)`,
+  `cache_activation_and_gradient`, or `attribution_patch`) uses LRP gradients.
+- **Clean exit:** All hooks are removed when leaving the `with` block, even if an exception occurs.
 
-## The rules
-
-Three effects exist, and each means the same thing at every site:
-
-- `half` — the uniform rule (Achtibat et al., 2024; the Half-rule of Arras et al., 2019): the
-  gradient into each factor of the product is halved.
-- `detach` — the site's modulating factor is treated as a constant of the forward pass and
-  receives no relevance: the signal-takes-all treatment of Arras et al. (2019), generalized.
-  It detaches one factor, never the site's output.
-- `identity` — the backward is rewired as `f(x) / x`, so relevance passes through unchanged.
-
-| site \ effect | `:half` | `:detach` (what is held constant) | `:identity` |
-|---|---|---|---|
-| `ln` — every LayerNorm and RMSNorm: pre-, post-, final and q/k norms, with or without weights, `1 + w` offsets | – | ✓ the scale (standard deviation or RMS): the LN-rule | – |
-| `act` — elementwise activations (SiLU, GELU variants, ReLU variants, squared ReLU, Mish, hard swish, tanh, xIELU); the BERT pooler, MLM-head and vision-projector (Llava) activations; the final-logit softcap `c * tanh(z / c)` (Gemma 2; an extension, not prescribed by RelP or AttnLRP) | – | – | ✓ the Identity-rule (Rezaei Jafari et al., 2024); parametric activations (PReLU, xIELU) lose their parameter gradients |
-| `mlp` — `act(gate) * up` in gated MLPs, including dense layers in MoE stacks | ✓ | ✓ the gate branch: constant gates as in LXT | – |
-| `attn_qk` — the attention score product `QKᵀ` | ✓ | – (symmetric: no distinguished factor) | – |
-| `attn_av` — the mixing product `pattern @ V` | ✓ | ✓ the pattern: the AH-rule, so relevance flows only through the values | – |
-| `attn_out` — attention output gates `sigmoid(gate(x)) * z` (HRM-Text) | – (unsupported) | ✓ the output gate | – |
-| `routing` — the MoE output weighting `Σₖ wₖ·Eₖ(x)` | ✓ | ✓ the routing weights `top_k_weights` | – |
-| `expert_mlp` — `act(gate) * up` inside each routed expert | ✓ | ✓ the expert gate branches | – |
-| `shared_expert_out` — `sigmoid(gate(x)) * shared_expert(x)` (Qwen2-MoE) | ✓ | ✓ the sigmoid mixing weight | – |
-| `shared_expert_mlp` — the shared expert's own `act(gate) * up` | ✓ | ✓ its gate branch | – |
-
-A site prefix before the colon selects every rule under it: `attn:half` is
-`attn_qk:half` + `attn_av:half` (under which queries and keys get 1/4 and values 1/2 of the
-ordinary gradient; the softmax keeps its plain gradient, which in gradient × input form is
-AttnLRP's softmax rule), `shared_expert:half` is `shared_expert_out:half` +
-`shared_expert_mlp:half`. The router's own softmax and top-k renormalization upstream of the
-routing weights keep their plain gradients under `routing:half`, as the attention softmax does
-under `attn_qk:half`; under `routing:detach` the router carries no gradient at all.
-
-`lrp_rules(model)` uses the `"attnlrp"` preset, `["ln:detach", "attn:half", "mlp:half",
-"routing:half", "expert_mlp:half", "shared_expert:half", "act:identity"]`; a preset name
-can be passed in place of a rule list (see [Presets](#presets)). An explicit
-list such as `lrp_rules(model, ["ln:detach", "attn_av:detach"])` uses only those rules. Two
-effects on one site conflict (`mlp:half` with `mlp:detach`), a rule selected twice is an
-error, and `attn_av:detach` with `attn_qk:half` is refused as inert (a detached pattern
-leaves no gradient through `QKᵀ`); a rule listed twice counts once. Every component that
-contains a requested rule's operation gets the rule or raises. A rule whose operation the
-model does not have (`mlp:half` on GPT-2) changes nothing, as the plain gradient is already
-its LRP gradient, and its site list is empty. The context manager yields the components each
-rule covers, keyed by the expanded rules:
-
-```python
-from transformer_lens.tools.analysis import lrp_rules
-
-with lrp_rules(model) as sites:
-    print(sites["act:identity"])  # GPT-2: ['blocks.0.mlp', ...]; sites["mlp:half"] is []
-```
-
-Run both the forward and the backward pass inside the block. Forward-only work (`no_grad`,
-`inference_mode`, `generate`, frozen models) runs unchanged inside it. The rules are
-first-order: a double backward through them raises. They are tested in eager mode only, not
-with `torch.compile` or gradient checkpointing. Entering `lrp_rules` again on a model where it
-is already active raises, because the rules would stack.
-
-## Filtering rules to components
-
-`filters` maps a rule (or a site prefix of rules in the set) to a names filter in TL's
-`names_filter` convention — a component name, a sequence of names, or a predicate on names —
-matched against the canonical component names that `sites` and the coverage report list:
-
-```python
-with lrp_rules(
-    model,
-    ["ln:detach", "attn_av:detach", "mlp:half", "act:identity"],
-    filters={"mlp:half": lambda name: name != "blocks.3.mlp"},
-) as sites:
-    ...
-```
-
-A rule applies only to the components its filter admits. An excluded component keeps its
-ordinary gradients — deliberately: no rule, no tripwire, and no refusal, even where the rule
-would otherwise raise on entry. Excluding a component a rule cannot cover is therefore the
-explicit per-component opt-out for partially supported models — a gated norm under
-`ln:detach`, or a hybrid stack's convolution mixers under the attention rules
-(`filters={"attn_av:detach": lambda name: ".attn" in name}` runs LFM2) — and the exclusions
-stay visible in `lrp_coverage(...).excluded`.
-
-- A filter for a rule not in the set, two filters covering the same rule, or a value that is
-  not a name, a sequence of names or a callable is an `LRPConfigError`.
-- A filter that excludes every component of its rule warns (`LRPWarning`, also for the
-  presets), so a misspelled name degrades into a visible warning, not a silent ablation.
-- `act:identity` covers a gated component's activation whenever the matching `:detach` rule
-  does not — including when a filter excludes that component from the detach rule.
-- The MLM-head and softcap sites are filtered by the names `sites` shows for them
-  (`"MLM head activation"`, `"final-logit softcap"`).
-- Unbridged modules guarded only by runtime tripwires (GLM-4-MoE's shared experts) have no
-  canonical component name and cannot be filtered.
-- Any filtered rule set is an ablation configuration: the conservation statements in this
-  document no longer apply to it.
-
-## Presets
-
-The literature rule sets have names: `rules` takes the name in place of the list
-(`lrp_rules(model, "cplrp")`), and `None` means `"attnlrp"`. Writing `PRODUCTS_HALF` for
-`["mlp:half", "routing:half", "expert_mlp:half", "shared_expert:half"]` and
-`PRODUCTS_DETACH` for the same sites with `:detach`:
-
-| Preset | Expands to | Attention | Products |
-|---|---|---|---|
-| `"attnlrp"` (the default; Achtibat et al. 2024, as in LXT) | `["ln:detach", "attn:half", *PRODUCTS_HALF, "act:identity"]` | Uniform rule | Uniform rule |
-| `"relp"` (Rezaei Jafari et al. 2025) | `["ln:detach", *PRODUCTS_HALF, "act:identity"]` | Plain gradient | Uniform rule |
-| `"cplrp"` (Ali et al. 2022, as in LXT) | `["ln:detach", "attn_av:detach", "attn_out:detach", *PRODUCTS_DETACH, "act:identity"]` | Constant pattern | Constant gates |
-
-CP-LRP conserves relevance exactly on models without biases, MoE included; so does the
-unnamed RelP-with-AH-rule configuration (`"relp"` plus `"attn_av:detach"` and
-`"attn_out:detach"`) on dense models. The default does not: AttnLRP's softmax rule has a
-bias term. Which preset explains best depends on the model:
-[A Close Look at Decomposition-based XAI-Methods for Transformer Language Models](https://arxiv.org/abs/2502.15886)
-(Table 2, mean reciprocal rank) puts AttnLRP ahead of CP-LRP on Llama-3.2-1B (0.814 vs 0.533)
-and BERT-base (0.705 vs 0.637), and CP-LRP ahead on GPT-2 small (0.706 vs 0.634) and GPT-2 XL;
-[MambaLRP](https://arxiv.org/abs/2406.07592) found the Half-rule more faithful than a constant
-gate. So start with the default for rotary, gated decoders and with `"cplrp"` for GPT-2.
-
-## Token attribution
+## Quickstart
 
 ```python
 import torch
@@ -142,263 +24,460 @@ import torch
 from transformer_lens.model_bridge import TransformerBridge
 from transformer_lens.tools.analysis import lrp_rules
 
-model = TransformerBridge.boot_transformers("gpt2", device="cpu")
+model = TransformerBridge.boot_transformers("gpt2", device="cpu").eval()
 tokens = model.to_tokens("The Eiffel Tower is in the city of")
 paris = model.to_single_token(" Paris")
 
 store = {}
 keep = [("blocks.0.hook_in", lambda t, hook: store.update(resid=t))]
-with lrp_rules(model), model.hooks(fwd_hooks=keep):
+with lrp_rules(model, "cplrp"), model.hooks(fwd_hooks=keep):
     logit = model(tokens)[0, -1, paris]
     (grad,) = torch.autograd.grad(logit, store["resid"])
+
 token_relevance = (store["resid"] * grad).sum(-1)  # [batch, pos]
 ```
 
-`blocks.0.hook_in` is the first residual stream, which includes the positional embedding on
-GPT-2. Use `hook_embed` for the token embedding only.
+`blocks.0.hook_in` captures the initial residual stream (token plus positional embeddings on
+GPT-2). Use `embed.hook_out` (or `hook_embed`) when you want token-embedding relevance alone.
 
-## Relevance at hook points
+---
+
+## Presets
+
+Pass a preset name to `lrp_rules(model, preset)` to select one of the standard rule sets from
+the literature (`None` defaults to `"attnlrp"`). Below, `PRODUCTS_HALF` stands for
+`["mlp:half", "routing:half", "expert_mlp:half", "shared_expert:half"]` and `PRODUCTS_DETACH`
+for the same sites with `:detach`:
+
+| Preset | Expanded rules | Attention | Gated products | Exact conservation (bias-free)? | Recommended starting point |
+|---|---|---|---|---|---|
+| `"attnlrp"` *(default)* | `["ln:detach", "attn:half", *PRODUCTS_HALF, "act:identity"]` | Uniform rule (`:half` on `QKᵀ` and `A·V`; plain softmax grad) | Uniform rule (`:half`) | No (AttnLRP's softmax rule has a bias term; MoE router absorbs relevance) | Modern rotary + SwiGLU decoders (Llama, Qwen, Gemma, Mistral), MoEs, BERT |
+| `"cplrp"` | `["ln:detach", "attn_av:detach", "attn_out:detach", *PRODUCTS_DETACH, "act:identity"]` | Detached pattern (`AH-rule`) | Constant gates (`:detach`) | **Yes** (dense and MoE) | GPT-2 family, or whenever exact conservation on MoE is required |
+| `"relp_ah"` | `["ln:detach", "attn_av:detach", "attn_out:detach", *PRODUCTS_HALF, "act:identity"]` | Detached pattern (`AH-rule`) | Uniform rule (`:half`) | **Yes** on dense models | Conservative attribution on gated-MLP decoders; Relevance Patching with frozen attention patterns |
+| `"relp"` | `["ln:detach", *PRODUCTS_HALF, "act:identity"]` | Plain gradient | Uniform rule (`:half`) | No (plain softmax grad) | Circuit discovery via Relevance Patching ([Rezaei Jafari et al., 2025](https://arxiv.org/abs/2508.21258)) |
+
+---
+
+## Walkthrough: IOI Attribution on Qwen3-0.6B
+
+This walkthrough adapts the Indirect Object Identification (IOI) task to compare plain
+**Gradient × Input** against **LRP** on `Qwen/Qwen3-0.6B` in a single backward pass.
+
+### 1. Load the model and define the IOI prompts
+
+Each prompt introduces two names and repeats one as the subject; the model should predict the
+*indirect object* (the non-repeated name) at the final token position.
+
+```python
+import matplotlib.pyplot as plt
+import torch
+
+from transformer_lens.model_bridge import TransformerBridge
+from transformer_lens.tools.analysis import lrp_rules
+from transformer_lens.tools.analysis.attribution_patching import (
+    cache_activation_and_gradient,
+)
+
+device = "cuda" if torch.cuda.is_available() else "cpu"
+model = TransformerBridge.boot_transformers("Qwen/Qwen3-0.6B", device=device).eval()
+
+prompts = [
+    "When John and Mary went to the shops, Mary gave the bag to",
+    "When John and Mary went to the shops, John gave the bag to",
+    "When Tom and James went to the park, James gave the ball to",
+    "When Tom and James went to the park, Tom gave the ball to",
+    "When Dan and Sid went to the shops, Sid gave an apple to",
+    "When Dan and Sid went to the shops, Dan gave an apple to",
+    "After Martin and Amy went to the park, Amy gave a drink to",
+    "After Martin and Amy went to the park, Martin gave a drink to",
+]
+answers = [
+    (" John", " Mary"),
+    (" Mary", " John"),
+    (" Tom", " James"),
+    (" James", " Tom"),
+    (" Dan", " Sid"),
+    (" Sid", " Dan"),
+    (" Martin", " Amy"),
+    (" Amy", " Martin"),
+]
+
+tokens = model.to_tokens(prompts)
+answer_indices = torch.tensor(
+    [[model.to_single_token(clean), model.to_single_token(corrupt)] for clean, corrupt in answers],
+    device=model.cfg.device,
+)
+
+# Verify the model predicts the indirect object on each prompt
+with torch.no_grad():
+    baseline_logits = model(tokens)
+print(model.to_string(baseline_logits[:, -1, :].argmax(dim=-1)))
+
+
+def get_logit_diff(logits: torch.Tensor) -> torch.Tensor:
+    final_logits = logits[:, -1, :]
+    correct = final_logits.gather(1, answer_indices[:, :1])
+    incorrect = final_logits.gather(1, answer_indices[:, 1:])
+    return (correct - incorrect).mean()
+```
+
+### 2. Compute the plain Gradient × Input baseline
 
 {func}`~transformer_lens.tools.analysis.attribution_patching.cache_activation_and_gradient`
-runs one forward and backward for any scalar metric and returns activations and gradients in
-the hook points' canonical shapes (per head at `hook_z`, `hook_q`, ...):
+runs one forward and backward pass for any differentiable scalar metric and caches both
+activations and gradients at the selected hook points:
 
 ```python
-from transformer_lens.tools.analysis import lrp_rules
-from transformer_lens.tools.analysis.attribution_patching import cache_activation_and_gradient
+def normalized_token_relevance(cache) -> torch.Tensor:
+    rel = (
+        cache.activations["embed.hook_out"].float()
+        * cache.gradients["embed.hook_out"].float()
+    ).sum(dim=-1)
+    return rel / rel.abs().max(dim=-1, keepdim=True).values
 
-def metric(logits):
-    return logits[0, -1, paris]
 
-# Include a point at the input (blocks.0.hook_in), so the backward pass reaches every layer.
-names = ["blocks.0.hook_in", "blocks.3.attn.hook_z", "blocks.3.mlp.hook_post", "blocks.3.hook_out"]
-with lrp_rules(model):
-    cache = cache_activation_and_gradient(model, tokens, metric, names_filter=names)
-relevance = {name: cache.activations[name] * cache.gradients[name] for name in names}
-head_relevance = relevance["blocks.3.attn.hook_z"].sum(-1)  # [batch, pos, head]
-neuron_relevance = relevance["blocks.3.mlp.hook_post"]  # [batch, pos, d_mlp]
+plain_cache = cache_activation_and_gradient(
+    model, tokens, get_logit_diff, names_filter=["embed.hook_out"]
+)
+gxi = normalized_token_relevance(plain_cache)
 ```
 
-Per-head relevance at `hook_z` is exact while the output projection is linear and has no
-bias. Other seeds are one `metric` away: a logit difference `logits[0, -1, a] - logits[0, -1, b]`
-explains a contrast, and on GPT-2, whose logits are mostly negative, LXT recommends seeding the
-target with +1 and every other token with -1/N. For a batch, return the sum of each example's
-target logit: the examples stay independent, and padded positions get no relevance. Compute
-relevance as `act.float() * grad.float()` in low precision. Differentiate a logit, not
-`return_type="loss"`: the log-softmax inside the loss has no rule, so the relevance would not
-sum to the loss.
+### 3. Compute LRP token relevance (with bit-identical forward outputs)
 
-The rule hooks run before user hooks on the same hook point, so a cached activation and its
-cached gradient are consistent: the cached gradient is the LRP gradient with respect to the
-cached tensor. User hooks may still edit activations, also in place. On a model without
-biases, the relevance of the residual stream is the same at every layer (for example at
-`blocks.3.hook_in` and `blocks.3.hook_out`). Exceptions to "activation × gradient is the
-relevance":
-
-- Under `attn_av:detach` everything that feeds the attention logits gets zero gradient
-  (`hook_q`, `hook_k`, `hook_rot_q`), while `hook_attn_scores` and `hook_pattern` report
-  their own gradients where the bridge rebuilds attention. Under `attn:half`,
-  `hook_attn_scores` and `hook_z` hold the full relevance of the two products and
-  `hook_pattern`, `hook_v`, `hook_q` and `hook_k` the share of each factor. Masked attention scores are `-inf`, so mask them
-  before multiplying: `torch.where(scores.isfinite(), scores * grad, 0)`.
-- Where HF runs attention itself, see the support table.
-- Under the LN-rule the gradient into `hook_scale` stops there.
-
-To explain through a sparse autoencoder, splice it in at a hook point and keep its error as a
-separate leaf, as in [Sparse Feature Circuits](https://arxiv.org/abs/2403.19647):
+Wrapping the exact same call in `with lrp_rules(model, "relp_ah"):` (or `with lrp_rules(model):`
+for `"attnlrp"`) replaces the backward pass while keeping forward predictions bit-identical:
 
 ```python
-store = {}
+with lrp_rules(model, "relp_ah"):
+    with torch.no_grad():
+        assert torch.equal(model(tokens), baseline_logits)
+    lrp_cache = cache_activation_and_gradient(
+        model, tokens, get_logit_diff, names_filter=["embed.hook_out"]
+    )
 
-def splice(act, hook):
-    latents = sae.encode(act)
-    reconstruction = sae.decode(latents)
-    error = (act - reconstruction).detach().requires_grad_()
-    store.update(latents=latents, error=error)
-    return reconstruction + error
+lrp_rel = normalized_token_relevance(lrp_cache)
+assert not torch.allclose(lrp_rel, gxi)
 
-with lrp_rules(model), model.hooks(fwd_hooks=[("blocks.3.hook_out", splice)]):
-    logit = model(tokens)[0, -1, paris]
-    grads = torch.autograd.grad(logit, [store["latents"], store["error"]])
-latent_relevance = store["latents"] * grads[0]
-error_relevance = store["error"] * grads[1]
+fig, axes = plt.subplots(1, 2, figsize=(11, 3.6), sharey=True)
+for ax, matrix, title in zip(axes, [gxi.cpu(), lrp_rel.cpu()], ["Gradient × Input", "LRP (relp_ah)"]):
+    im = ax.matshow(matrix, vmin=-1, vmax=1, cmap="RdBu_r")
+    ax.set_title(title)
+    ax.set_xlabel("Token position")
+axes[0].set_ylabel("Prompt index")
+fig.colorbar(im, ax=axes.ravel().tolist(), shrink=0.8)
+plt.show()
 ```
 
-Latent and error relevance sum to the hook point's relevance minus the decoder bias's share
-(`b_dec · grad`); upstream of the splice, relevance flows only through the latents.
+In plain Gradient × Input, normalization scales and SwiGLU/softmax derivatives scatter noise
+across function words (`When`, `,`, `gave`, `to`). Under LRP, relevance concentrates cleanly on
+the three causally decisive name positions (IO, S1, and S2).
 
-JumpReLU and TopK latents need no rule: their gradient already equals the Identity-rule's.
+### 4. Attribute relevance to attention heads and MLPs in the same pass
 
-## Relevance patching (RelP)
+Include intermediate hook points alongside `"embed.hook_out"` (keeping an early hook ensures
+the backward pass traverses all layers):
 
-Relevance patching is attribution patching with LRP gradients instead of plain gradients. Run
-{func}`~transformer_lens.tools.analysis.attribution_patching.attribution_patch` inside the block,
-at node or edge granularity:
+```python
+hook_names = (
+    ["embed.hook_out"]
+    + [f"blocks.{i}.attn.hook_z" for i in range(model.cfg.n_layers)]
+    + [f"blocks.{i}.mlp.hook_post" for i in range(model.cfg.n_layers)]
+)
+
+with lrp_rules(model, "attnlrp"):
+    full_cache = cache_activation_and_gradient(
+        model, tokens, get_logit_diff, names_filter=hook_names
+    )
+
+# Per-head relevance aggregated across batch, position, and head dimension: [n_layers, n_heads]
+head_relevance = torch.stack(
+    [
+        (
+            full_cache.activations[f"blocks.{i}.attn.hook_z"].float()
+            * full_cache.gradients[f"blocks.{i}.attn.hook_z"].float()
+        ).sum(dim=(0, 1, 3))
+        for i in range(model.cfg.n_layers)
+    ]
+)
+```
+
+---
+
+## Core Workflows
+
+### Relevance at hook points and choosing a target metric
+
+- **Contrastive & mean-centered seeds:** Differentiate a logit (`logits[0, -1, target]`), a
+  logit difference (`logits[0, -1, a] - logits[0, -1, b]`), or a mean-centered logit
+  (`logits[0, -1, target] - logits[0, -1].mean()`, recommended by LXT on models like GPT-2 whose
+  raw logits have a negative offset). Do **not** differentiate `return_type="loss"`: the
+  cross-entropy `log_softmax` has no LRP rule, so relevance will not conserve the loss value.
+- **Batched sequences:** Sum (or average) each example's target logit. Examples in a batch do
+  not interact, and masked padding tokens receive zero relevance.
+- **Low precision:** Multiply `act.float() * grad.float()` before summing when running in
+  `bfloat16`.
+- **Hook execution order:** LRP hooks prepend themselves ahead of user hooks on the same
+  `HookPoint`, so cached gradients are always the LRP gradients wrt the cached activations, and
+  user forward hooks can still edit activations (including in place).
+- **Special hook points:**
+  - Under `"attn_av:detach"`, everything upstream of attention scores (`hook_q`, `hook_k`,
+    `hook_rot_q`) receives zero gradient.
+  - Under `"attn:half"`, `hook_attn_scores` and `hook_z` carry the full relevance of the two
+    attention products, while `hook_q`, `hook_k`, `hook_pattern`, and `hook_v` carry each
+    factor's half-share. Mask `-inf` causal entries before multiplying:
+    `torch.where(scores.isfinite(), scores * grad, 0.0)`.
+  - On models where HuggingFace runs attention internally without rebuilding `hook_pattern`
+    (such as OPT, GPT-J, T5, BART), scaling happens at the `q`, `k`, and `v` projection outputs;
+    input and `hook_q`/`hook_k`/`hook_v` relevances match rebuilt attention, while internal
+    post-projection points inside HF report unscaled gradients.
+
+### Relevance Patching (RelP)
+
+Relevance patching ([Rezaei Jafari et al., 2025](https://arxiv.org/abs/2508.21258)) is
+attribution patching computed with LRP gradients instead of ordinary gradients. Call
+{func}`~transformer_lens.tools.analysis.attribution_patching.attribution_patch` inside
+`with lrp_rules(model, ...):` at either node or edge granularity:
 
 ```python
 from transformer_lens.tools.analysis import EdgeAttributionConfig, attribution_patch, lrp_rules
 
-with lrp_rules(model):
-    nodes = attribution_patch(model, clean, corrupt, metric_fn)
+with lrp_rules(model, "relp"):
+    nodes = attribution_patch(model, clean_tokens, corrupt_tokens, metric_fn)
     edges = attribution_patch(
-        model, clean, corrupt, metric_fn, EdgeAttributionConfig(granularity="edge")
+        model, clean_tokens, corrupt_tokens, metric_fn, EdgeAttributionConfig(granularity="edge")
     )
 ```
 
-The edge sweep normalizes per-head copies of the residual stream through the raw HF `ln1`
-module; the LN-rule covers that call too, so the edge scores of each writer add up to its node
-score. Under `attn_av:detach`, edges into queries and keys score exactly zero.
+Because the LN-rule hooks the underlying HF normalization module directly, per-head edge
+normalization through `ln1` is automatically covered and each writer's outgoing edge scores sum
+to its node score. Under `"relp_ah"` or `"cplrp"`, edges into queries and keys score zero.
 
-## Supported models and what raises
+### Explaining through Sparse Autoencoders (SAEs)
 
-The rules need no recomputation of HF modules: they attach to hook points and HF modules that
-the model already runs, so architectures built from the standard bridge components need no
-extra code. Conservation is tested on GPT-2, GPT-J, GPT-NeoX, OPT, Llama, Gemma 2, Qwen3,
-OLMo, Phi-3, BERT, RoBERTa, T5 and BART, and bit-identical forwards in raw and compatibility
-mode, float32 and bfloat16. In bfloat16 LRP gradients are as close to float64 as plain ones
-(about 1%). In float16 the LN-rule gradient can overflow where the plain backward can; use
-bfloat16 or float32. The module docstring lists the assumptions about HF and the bridge that
-the runtime checks cannot see.
+Splice an SAE into a hook point while keeping its reconstruction error as an explicit leaf
+tensor (as in [Marks et al., 2024](https://arxiv.org/abs/2403.19647)):
 
-| Situation | Behavior |
-|---|---|
-| Attention that the bridge rebuilds (most decoders) | `attn_av:detach` as a zero gradient below `hook_attn_scores`; `attn_qk:half` and `attn_av:half` as halved gradients below `hook_attn_scores` and below `hook_z` (the `o` projection input). |
-| Attention that runs inside HF (GPT-J, OPT, GPT-Neo, T5, BART, ...) | Gradient scales at the q, k (and v) projection outputs: 0 for `attn_av:detach`; 1/4, 1/4 and 1/2 for `attn:half`. Queries and keys feed only the attention logits and values only `pattern @ V`, so the input relevance is the same, but q/k norms and other HF-internal points after the projections report unscaled gradients. `NotImplementedError` without separate q, k and v projections (fused QKV, keys equal to values, keys from another layer). |
-| Compatibility mode with processed weights, gated MLP | The bridge calls the activation as a function, so the Identity-rule raises `RuntimeError` on the first forward. Use `enable_compatibility_mode(no_processing=True)`, a raw bridge, or rules without `act:identity`. |
-| BERT, RoBERTa; Llava-style vision-language models | The MLM head's activation (a module in BERT, a function in RoBERTa) gets the Identity-rule between `mlm_head` and `ln_final`; the vision tower gets the rules like the language model, and the projector's activation the Identity-rule. |
-| MoE blocks with the standard HF experts module (Mixtral, Qwen2-MoE, Qwen3-MoE, OLMoE, DeepSeek V2/V3, Granite-MoE, Ernie 4.5 MoE, ...), in any experts implementation | `act:identity` on the experts' activation. `routing:half`: halved gradient at the experts' output; `expert_mlp:half`: at their input (`act(gate) * up`, both factors linear in the input); `shared_expert_out:half`: on both factors of Qwen2-MoE's shared-expert gate. The `:detach` effects zero the gradient into the routing weights, the expert gates and the shared-expert gate respectively. The shared expert's own GLU is `shared_expert_mlp:*`; dense layers in the stack are `mlp:*`; the router keeps its plain gradient. Input and hook-point gradients equal LXT's per-expert placement; expert parameter gradients (`gate_up_proj`) do not. |
-| Other MoE implementations (GPT-OSS's clamped SwiGLU, Llama 4, JetMoE, ...) | `NotImplementedError` for the MoE rules and `act:identity`; `rules=["ln:detach", "attn_av:detach"]` or `["ln:detach", "attn:half"]` still works. |
-| MoE blocks whose adapter leaves a gated MLP unbridged (GLM-4-MoE shared experts; the GLM-4-MoE-Lite and GLM-MoE-DSA adapters do not bridge them either) | `RuntimeError` on the forward for the MLP, MoE and `act:identity` rules. |
-| Gated attention outputs | With their own `gate` projection (HRM-Text): `attn_out:detach` holds the gate constant (`attn_out:half` is not defined). Inside `q_proj` (`gated_q_proj`; Qwen3-Next, Qwen3.5, which are hybrids anyway): `attn_out:detach` raises. `attn_qk:half` and `attn_av:half` raise for both. |
-| KV-cache decoding (`generate`, `past_key_values`) | Supported. Self-attention projects K and V of every new token. HF-run cross-attention (T5) may skip its k and v projections only when the same cache object got K and V through the rule earlier in the block; otherwise it raises. A cache filled outside the block keeps ordinary gradients for the cached positions. |
-| SSM, linear-attention, RWKV and gated-convolution mixers | Hybrid stacks (Jamba, Falcon-H1, Bamba, LFM2, Qwen3-Next): `NotImplementedError` for every rule but `ln:detach` and `act:identity`, which alone still work. Pure SSM models (Mamba, Mamba-2, opaque blocks): every rule set raises. |
-| Final-logit softcap (Gemma 2, `output_logits_soft_cap`) | Identity-rule, applied to the logits that the HF model returns. A loss that HF computes inside the model (`original_model(..., labels=...)`) or a tuple output (`return_dict=False`) raises `RuntimeError`; compute the loss from the logits, as the bridge's `return_type="loss"` does. |
-| Gated norms; opaque and AltUp blocks | `NotImplementedError` on entry (gated norms: for `ln:detach`). |
-| Native-source bridges (`TransformerBridge.boot_native`) | Both attention treatments, through the `pattern_fn` seam. The MLP calls its activation as a function, so the Identity-rule raises `NotImplementedError` on entry; use `rules=["ln:detach", "attn_av:detach"]` or `["ln:detach", "attn:half"]`. |
-| Activations not known to be elementwise with `f(0) = 0` (sigmoid, softplus, GLU, unknown classes), or in-place activations | `NotImplementedError` for `act:identity`. |
-| A LayerNorm or `*RMSNorm` that the adapter wraps as a plain component (DeepSeek `q_a_layernorm`) | LN-rule on the HF module. |
-| Any other norm or activation outside every covered component runs | `RuntimeError` on the forward, naming the rules to drop. |
-| A forward hook edits `hook_scale` or `hook_normalized` of a native-path norm | `RuntimeError`: the bridge then rebuilds the norm output and the LN-rule does not apply. |
+```python
+store = {}
 
-Each rule checks on every forward that needs gradients that it ran where it applies, so a
-bypass raises instead of giving ordinary gradients. Run the model and all submodules in
-evaluation mode; `lrp_rules` raises `LRPConfigError` (a `ValueError`) on entry otherwise.
+def splice_sae(act, hook):
+    latents = sae.encode(act)
+    recon = sae.decode(latents)
+    error = (act - recon).detach().requires_grad_()
+    store.update(latents=latents, error=error)
+    return recon + error
 
-### Surveying a model
+with lrp_rules(model), model.hooks(fwd_hooks=[("blocks.3.hook_out", splice_sae)]):
+    logit = model(tokens)[0, -1, paris]
+    latent_grad, error_grad = torch.autograd.grad(logit, [store["latents"], store["error"]])
 
-`lrp_coverage(model, rules)` reports what `lrp_rules` would cover without raising at the
-first unsupported component and without running a forward: per rule, the components it
-would be installed on and, for each component it cannot cover, the reason. `rules=None`
-surveys every rule separately, so the effects of one site can be compared; a given
-list is surveyed together, exactly as `lrp_rules` would apply it (under
-`["mlp:detach", "act:identity"]` the detach rule absorbs the gated activations).
-`lrp_rules` with the
-same rules and filters installs exactly when the survey's `ok` holds; runtime-only
-failures (the rows above that raise `RuntimeError` on the forward) are beyond a static
-survey. With `filters`, the components a filter deselected are reported per rule in
-`excluded`.
+latent_relevance = store["latents"] * latent_grad
+error_relevance = store["error"] * error_grad
+```
+
+`latent_relevance` and `error_relevance` sum to the hook point's relevance minus the SAE
+decoder bias contribution (`b_dec · grad`), and JumpReLU / TopK SAE activations require no
+extra rule because their straight-through/piecewise-linear derivative already matches the
+Identity-rule.
+
+---
+
+## Fine-Grained Rules, Filtering & Coverage Survey
+
+### The `site:effect` grammar
+
+Instead of a preset name, you can pass an explicit list of `"site:effect"` rules such as
+`lrp_rules(model, ["ln:detach", "attn_av:detach", "act:identity"])`. Three effects exist:
+
+- `:half` — halves the backward gradient into each factor of a binary product (Uniform / Half-rule).
+- `:detach` — holds the modulating factor constant during backward so it receives zero relevance.
+- `:identity` — replaces an elementwise activation's derivative with `f(x) / x` (`0` at `x == 0`).
+
+| Site | Operation covered | `:half` | `:detach` (what is held constant) | `:identity` |
+|---|---|---|---|---|
+| `ln` | LayerNorm & RMSNorm (pre-, post-, final, Q/K, bottleneck norms; with/without weights or `1 + w` offsets) | – | ✓ Norm scale (std or RMS): **LN-rule** | – |
+| `act` | Elementwise activations (`f(0) = 0`: GELU/SiLU/ReLU/Mish/Hardswish/Tanh/xIELU/ReLU²), BERT pooler & MLM head, VLM projector, final-logit softcap | – | – | ✓ **Identity-rule** |
+| `mlp` | Gated MLP product `act(gate) * up` (including dense layers in interleaved MoE stacks) | ✓ | ✓ Gate branch (`act(gate)`) | – |
+| `attn_qk` | Attention score product `Q @ Kᵀ` | ✓ | – *(symmetric product)* | – |
+| `attn_av` | Attention value mixing `pattern @ V` | ✓ | ✓ Attention pattern: **AH-rule** | – |
+| `attn_out` | Attention output gate `sigmoid(gate(x)) * z` (e.g. HRM-Text) | – | ✓ Output gate | – |
+| `routing` | MoE expert weighting `Σₖ wₖ · Eₖ(x)` | ✓ | ✓ Routing weights `top_k_weights` | – |
+| `expert_mlp` | Routed expert product `act(gate) * up` | ✓ | ✓ Expert gate branch | – |
+| `shared_expert_out` | Shared-expert sigmoid gate `sigmoid(g(x)) * E_shared(x)` (e.g. Qwen2-MoE) | ✓ | ✓ Sigmoid gate | – |
+| `shared_expert_mlp` | Shared expert's internal `act(gate) * up` | ✓ | ✓ Shared expert gate branch | – |
+
+**Site prefixes:** `"attn:half"` expands to `["attn_qk:half", "attn_av:half"]` (giving queries
+and keys `1/4` and values `1/2` of their plain gradient), and `"shared_expert:half"` expands to
+`["shared_expert_out:half", "shared_expert_mlp:half"]` (similarly for `:detach`).
+
+`lrp_rules` yields a dictionary mapping each expanded rule to the canonical component names it
+installed on:
+
+```python
+with lrp_rules(model, "attnlrp") as sites:
+    print(sites["ln:detach"])  # ['blocks.0.ln1', 'blocks.0.ln2', ..., 'ln_final']
+```
+
+Conflicting effects on the same site (`mlp:half` with `mlp:detach`), duplicate selection via a
+prefix (`attn:half` with `attn_qk:half`), and the inert pair `attn_av:detach` + `attn_qk:half`
+raise `LRPConfigError`. Forward-only calls (`torch.no_grad()`, `torch.inference_mode()`,
+`model.generate()`) run unchanged inside the block; nesting `lrp_rules` on the same model or
+running a double backward raises `RuntimeError`.
+
+### Filtering rules to specific components
+
+`filters` maps any rule (or site prefix) in the active rule set to a TransformerLens
+`names_filter` — a single component name, a sequence of names, or a `Callable[[str], bool]`
+matched against the canonical component names reported in `sites` and `lrp_coverage`:
+
+```python
+# Apply the LN-rule only to attention Q/K norms, leaving block and final norms ordinary:
+with lrp_rules(
+    model,
+    ["ln:detach"],
+    filters={"ln:detach": lambda name: name.endswith(("q_norm", "k_norm"))},
+):
+    ...
+```
+
+- Excluded components keep ordinary PyTorch gradients and suppress any structural refusal for
+  that rule — making `filters` the explicit per-component opt-out for hybrid stacks (for
+  example, `filters={"attn_av:detach": lambda name: ".attn" in name}` runs LFM2 by skipping its
+  short-convolution layers).
+- When `mlp:detach` (or `expert_mlp:detach`) is filtered off a component while `act:identity`
+  is active, `act:identity` automatically covers that component's gate activation.
+- Special non-component sites match their display names in `sites`: `"MLM head activation"` and
+  `"final-logit softcap"`.
+- Any filtered rule set is an ablation configuration where relevance conservation does not hold.
+
+### Surveying model coverage (`lrp_coverage`)
+
+{func}`~transformer_lens.tools.analysis.lrp.lrp_coverage` inspects a model without running a
+forward pass or requiring evaluation mode, reporting all applied, unsupported, and excluded
+components per rule:
 
 ```python
 from transformer_lens.tools.analysis import lrp_coverage
 
-print(lrp_coverage(model))  # One line per rule; .detail() lists every component.
-coverage = lrp_coverage(model, ["ln:detach", "attn:half", "mlp:half", "act:identity"])
-if not coverage.ok:
-    print(coverage.unsupported)  # rule -> {component: reason}
-```
-
-Unlike `lrp_rules`, the survey does not require evaluation mode, and it leaves the model
-unchanged.
-
-The coverage also classifies every norm by its structural position, for use with filters:
-`coverage.norms(group)` returns the canonical names in one group — `pre` and `post` (a
-block's pre- and post-norm slots, `post` by the adapters' `*_post` naming contract), `attn`
-(norms inside attention: q/k norms, DeepSeek's bottleneck norms), `final` (the readout
-norm), `other` (everything else, e.g. embedding norms). `.detail()` annotates the
-`ln:detach` sites with their groups. The classification is structural, so a model may file
-a norm where you would not (BERT's post-attention norm lives inside HF's attention module
-and lands in `attn`); the per-name filter is the override:
-
-```python
-coverage = lrp_coverage(model, ["ln:detach"])
-with lrp_rules(model, ["ln:detach"], filters={"ln:detach": coverage.norms("attn")}):
-    ...  # the LN-rule on q/k norms only
+print(lrp_coverage(model))               # Summary across every rule in ALL_RULES
+cov = lrp_coverage(model, "attnlrp")     # Survey a specific preset or rule list
+if not cov.ok:
+    print(cov.detail())                  # Full per-component breakdown with reasons
 ```
 
 ### Errors and warnings
 
-Every error is an `LRPError` and also the builtin named above, so existing `except ValueError`
-code keeps working. Each message names the component and the rules to drop.
+All LRP exceptions inherit from both `LRPError` and the corresponding Python built-in:
 
-| Class | Builtin | Raised for |
+| Exception / Warning | Built-in base | When it fires |
 |---|---|---|
-| `LRPConfigError` | `ValueError` | An empty or unknown rule, a string that is not a preset name (`rules="ln:detach"`; pass `["ln:detach"]`), two effects on one site (`mlp:half` and `mlp:detach`), a rule selected twice, an undefined cell (`attn_qk:detach`), the inert pair `attn_av:detach` + `attn_qk:half`, an invalid `filters` mapping, or a module in training mode. On entry. |
-| `LRPUnsupportedError` | `NotImplementedError` | A requested rule meets a component it cannot cover. On entry. |
-| `LRPRuntimeError` | `RuntimeError` | A forward that needs gradients bypassed a rule, or `lrp_rules` is already active on the model. |
+| `LRPConfigError` | `ValueError` | Empty, unknown, or conflicting rules; passing a non-preset string (`rules="ln:detach"` instead of `["ln:detach"]`); invalid `filters`; or a submodule in training mode (`model.eval()` not called). Fires on entry. |
+| `LRPUnsupportedError` | `NotImplementedError` | A requested rule encounters a component it cannot cover and that is not excluded via `filters`. Names the component and rule(s) to drop. Fires on entry. |
+| `LRPRuntimeError` | `RuntimeError` | Nested `lrp_rules` on the same model, or a gradient-requiring forward pass bypassed an installed rule hook. Fires during forward. |
+| `LRPWarning` | `UserWarning` | A rule in a custom (non-preset) list matched zero components; a filter excluded 100% of a rule's components; or `"ln:detach"` was installed on a `float16` model. |
 
-`LRPWarning` (a `UserWarning`) flags a rule of a custom set that finds nothing to act on
-(`["ln:detach", "mlp:half"]` on GPT-2), a filter that excluded every component of its rule,
-and the LN-rule on float16 models. The presets above never warn about a missing operation
-(CP-LRP's `mlp:detach` on GPT-2), but filter warnings fire even for them.
+---
 
-## Conservation and interpretation
+## Supported Model Architectures
 
-`scripts/lrp_conservation_plot.py` plots input relevance against the explained logit for any
-model. Conservation (input relevance summing to the explained output) holds exactly only when
-nothing else absorbs relevance:
+Because `lrp_rules` hooks existing bridge hook points and standard HuggingFace submodules, it
+works out of the box across standard dense, MoE, encoder, encoder-decoder, and multimodal
+architectures in `TransformerBridge`:
 
-- Biases, including LayerNorm biases, absorb relevance. Zero them to check conservation.
-- Under `routing:half` the MoE router receives relevance through the routing product and
-  passes it on with its plain gradient, as in AttnLRP, so only CP-LRP (`routing:detach`)
-  conserves relevance on MoE.
-- AttnLRP's softmax rule is not conservative (it has a bias term), and the attention-logit
-  softcap (Gemma 2) sits on that path; under `attn_av:detach` both get zero gradient. The
-  `"relp"` preset keeps the plain attention gradient. So the `"attnlrp"` default does not
-  conserve exactly: on dense models only `"cplrp"` and RelP with the AH-rule (`"relp"` plus
-  `attn_av:detach` and `attn_out:detach`) do.
-- HF RMSNorm computes in float32 even in a float64 model, so conservation holds there to about
-  `1e-7` relative.
-- For ReLU, the Identity-rule gives the ordinary gradient (`relu(x) / x = relu'(x)`). Where an
-  activation input is exactly 0, the Identity-rule passes no gradient upstream.
-- Only computations that run inside the block use the rules. A KV cache filled outside the
-  block keeps its ordinary gradients, and other forwards on the same model that run at the same
-  time (other threads) also see the rules.
+| Category | Supported HF architectures (representative) | Prominent member models | Preset & behavior notes |
+|---|---|---|---|
+| **Dense decoders (Bridge-rebuilt attention)** | `LlamaForCausalLM`, `MistralForCausalLM`, `Ministral3ForCausalLM`, `Qwen2ForCausalLM`, `Qwen3ForCausalLM`, `GemmaForCausalLM`, `Gemma2ForCausalLM`, `Gemma3ForCausalLM`, `VaultGemmaForCausalLM`, `GPT2LMHeadModel`, `GPTNeoXForCausalLM`, `PhiForCausalLM`, `Phi3ForCausalLM`, `OlmoForCausalLM`, `Olmo2ForCausalLM`, `Olmo3ForCausalLM`, `BloomForCausalLM`, `FalconForCausalLM`, `MPTForCausalLM`, `CodeGenForCausalLM`, `CohereForCausalLM`, `Cohere2ForCausalLM`, `Starcoder2ForCausalLM`, `GPTBigCodeForCausalLM`, `GraniteForCausalLM`, `NemotronForCausalLM`, `SmolLM3ForCausalLM`, `StableLmForCausalLM`, `GlmForCausalLM`, `Glm4ForCausalLM`, `Ernie4_5ForCausalLM`, `ExaoneForCausalLM`, `Exaone4ForCausalLM`, `HunYuanDenseV1ForCausalLM`, `InternLM2ForCausalLM`, `BaichuanForCausalLM`, `ApertusForCausalLM`, `ArceeForCausalLM`, `SeedOssForCausalLM`, `Jais2ForCausalLM`, `OuroForCausalLM` | `meta-llama/Llama-3.2-1B`, `meta-llama/Llama-3.1-8B`, `Qwen/Qwen3-0.6B`, `Qwen/Qwen3-8B`, `google/gemma-2-2b`, `google/gemma-3-1b-pt`, `mistralai/Mistral-7B-v0.1`, `openai-community/gpt2`, `EleutherAI/pythia-1.4b`, `microsoft/Phi-3-mini-4k-instruct`, `allenai/OLMo-2-1124-7B`, `bigcode/starcoder2-7b`, `CohereLabs/c4ai-command-r7b-12-2024`, `ibm-granite/granite-3.3-8b-instruct` | All 4 presets supported. Use `"attnlrp"` (or `"relp_ah"` for exact conservation) on rotary/gated decoders and `"cplrp"` on GPT-2. Gemma 2's final-logit softcap receives `act:identity`. |
+| **Dense decoders (HF-delegated attention, separate Q/K/V)** | `OPTForCausalLM`, `GPTJForCausalLM`, `GPTNeoForCausalLM`, `XGLMForCausalLM`, `OpenELMForCausalLM`, `BitNetForCausalLM`, `MiniCPMForCausalLM`, `MiniCPM3ForCausalLM`, `YoutuForCausalLM`, `ModernBertDecoderForCausalLM`, `NanoChatForCausalLM` | `facebook/opt-1.3b`, `EleutherAI/gpt-j-6b`, `EleutherAI/gpt-neo-125m`, `roneneldan/TinyStories-1M`, `microsoft/bitnet-b1.58-2B-4T`, `apple/OpenELM-3B`, `openbmb/MiniCPM3-4B`, `jhu-clsp/ettin-decoder-1b` | All 4 presets supported. Attention rules scale gradients at `q`, `k`, and `v` projection outputs; input and `hook_q`/`k`/`v` relevances are exact, while HF-internal post-projection norms report unscaled gradients. |
+| **Decoders with standalone attention output gate** | `HrmTextForCausalLM` | `sapientinc/HRM-Text-1B` | Supported under `"cplrp"`, `"relp_ah"`, and `"relp"` (`attn_out:detach` holds the output gate constant). `"attnlrp"` (`attn:half`) is not defined on gated attention outputs. |
+| **Sparse Mixture-of-Experts (standard HF gated experts)** | `MixtralForCausalLM`, `Qwen2MoeForCausalLM`, `Qwen3MoeForCausalLM`, `OlmoeForCausalLM`, `DeepseekV2ForCausalLM`, `DeepseekV3ForCausalLM`, `GraniteMoeForCausalLM`, `PhiMoEForCausalLM`, `Ernie4_5_MoeForCausalLM`, `FlexOlmoForCausalLM`, `MiniMaxM2ForCausalLM` | `Qwen/Qwen3-30B-A3B`, `Qwen/Qwen1.5-MoE-A2.7B`, `mistralai/Mixtral-8x7B-v0.1`, `allenai/OLMoE-1B-7B-0924`, `deepseek-ai/DeepSeek-V2-Lite`, `deepseek-ai/DeepSeek-V3`, `ibm-granite/granite-3.1-3b-a800m-instruct`, `microsoft/Phi-3.5-MoE-instruct` | All 4 presets supported across eager and grouped-matmul expert backends (including shared experts and interleaved dense layers). Input and hook-point gradients match LXT; `"cplrp"` (`routing:detach`) conserves relevance exactly on MoE. |
+| **Masked & bidirectional encoders** | `BertForMaskedLM`, `BertLMHeadModel`, `RobertaForMaskedLM`, `LLaDAModelLM`, `DreamModel`, `GiddForDiffusionLM` | `google-bert/bert-base-uncased`, `FacebookAI/roberta-base`, `distilbert/distilroberta-base`, `GSAI-ML/LLaDA-8B-Base`, `Dream-org/Dream-v0-Base-7B` | All 4 presets supported. BERT and RoBERTa MLM-head activations (module or functional GELU) receive `act:identity` between `mlm_head` and `ln_final`. |
+| **Encoder-decoders (Seq2Seq & ASR)** | `T5ForConditionalGeneration`, `MT5ForConditionalGeneration`, `LongT5ForConditionalGeneration`, `T5GemmaForConditionalGeneration`, `BartForConditionalGeneration`, `MBartForConditionalGeneration`, `M2M100ForConditionalGeneration`, `MarianMTModel`, `BlenderbotForConditionalGeneration`, `PegasusForConditionalGeneration`, `LEDForConditionalGeneration`, `WhisperForConditionalGeneration` | `google-t5/t5-small`, `google/flan-t5-base`, `google/mt5-base`, `facebook/bart-large`, `facebook/nllb-200-distilled-600M`, `Helsinki-NLP/opus-mt-en-de`, `openai/whisper-small` | All 4 presets supported across encoder, decoder, and cross-attention stacks (including cached KV decoding when the cache was populated inside the `lrp_rules` block). |
+| **Vision, audio & multimodal models** | `ViTForImageClassification`, `ViTModel`, `DeiTForImageClassification`, `Dinov2Model`, `ASTForAudioClassification`, `HubertModel`, `Wav2Vec2Model`, `LlavaForConditionalGeneration`, `LlavaNextForConditionalGeneration`, `LlavaOnevisionForConditionalGeneration`, `Gemma3ForConditionalGeneration`, `Qwen2_5_VLForConditionalGeneration`, `Qwen3VLForConditionalGeneration`, `Qwen3VLMoeForConditionalGeneration`, `Mistral3ForConditionalGeneration`, `Idefics3ForConditionalGeneration`, `Glm4vForConditionalGeneration`, `Qwen2AudioForConditionalGeneration`, `AudioFlamingo3ForConditionalGeneration`, `GlmAsrForConditionalGeneration` | `google/vit-base-patch16-224`, `facebook/dinov2-base`, `MIT/ast-finetuned-audioset-10-10-0.4593`, `llava-hf/llava-1.5-7b-hf`, `google/gemma-3-4b-it`, `Qwen/Qwen2.5-VL-7B-Instruct`, `Qwen/Qwen3-VL-8B-Instruct`, `Qwen/Qwen2-Audio-7B-Instruct` | All 4 presets apply across both the sensory encoder tower, the multimodal projector (`VisionProjectionBridge`), and the language model backbone. |
 
-LRP relevance is an attribution, not a causal effect: check important components with real
-interventions before you make a causal claim.
+---
 
-## Cost
+## Unsupported Modules and Why They Raise
 
-Without the context manager nothing changes: no code runs on any forward or backward path.
-Entering and leaving it walks the model once (about 1 ms for a small model). Inside it, each
-layer runs about 17 small Python hooks and a few elementwise autograd functions, so the
-relative overhead is larger on small models: on CPU (random 8-layer Llama, batch 4 × 128),
-forward plus backward took 4% longer at `d_model` 1024 and 8–21% longer at `d_model` 512,
-for every preset; a Qwen3-MoE model with 8 experts took 8–10% longer. The extra memory is
-about one activation-sized tensor per norm (its output, kept for the correction) and short-lived
-copies at the other sites; the Identity-rule's saved ratio `f(x) / x` replaces the
-activation's own saved input.
+Every rule fails closed when a model contains a nonlinearity it cannot cover, rather than
+silently returning ordinary gradients on part of the graph:
 
-API: {func}`~transformer_lens.tools.analysis.lrp.lrp_rules`.
+| Unsupported module / situation | Example architectures / models | Error raised | Reason & workaround |
+|---|---|---|---|
+| **Pure SSM, RWKV & long-convolution blocks** (`SSMBlockBridge`, `_RwkvBlockBridge`, `_HyenaBlockBridge`) | `MambaForCausalLM` (`state-spaces/mamba-790m-hf`), `Mamba2ForCausalLM`, `FalconMambaForCausalLM`, `NemotronHForCausalLM`, `Zamba2ForCausalLM`, `RecurrentGemmaForCausalLM`, `RwkvForCausalLM`, `RWKV7ForCausalLM`, `HyenaDNAForCausalLM` | `LRPUnsupportedError` on entry | No LRP rules are implemented for selective state-space recurrences, WKV linear attention, or Hyena convolutions. |
+| **Non-attention token mixers in hybrid stacks** (`SSMMixerBridge`, `SSM2MixerBridge`, `GatedDeltaNetBridge`, `Lfm2ShortConvBridge`) | `JambaForCausalLM`, `BambaForCausalLM`, `FalconH1ForCausalLM`, `GraniteMoeHybridForCausalLM`, `OlmoHybridForCausalLM`, `Lfm2ForCausalLM` (`LiquidAI/LFM2-350M`), `Lfm2MoeForCausalLM`, `Qwen3NextForCausalLM`, `Qwen3_5ForCausalLM`, `Qwen3_5MoeForCausalLM` | `LRPUnsupportedError` on entry (for attention/MLP/MoE rules) | Hybrid blocks interleave or parallel-sum attention with SSM, GatedDeltaNet, or short-conv mixers that lack LRP rules. *Workaround:* `["ln:detach", "act:identity"]` works alone, or exclude non-attention components explicitly via `filters`. |
+| **Gated RMSNorm** (`GatedRMSNormBridge`) | `Mamba2ForCausalLM`, `BambaForCausalLM`, `FalconH1ForCausalLM`, `GraniteMoeHybridForCausalLM`, `NemotronHForCausalLM`, `Zamba2ForCausalLM` | `LRPUnsupportedError` on entry (for `ln:detach`) | Computes `norm(x) * silu(z)`, adding a multiplicative SiLU gate that `_FrozenScaleNorm`'s affine-only backward correction does not cover. *Workaround:* drop `"ln:detach"` or exclude gated norms via `filters`. |
+| **Fused gated Q projections (`gated_q_proj`) & `:half` on gated attention outputs** | `Qwen3NextForCausalLM`, `Qwen3_5ForCausalLM`, `AfmoeForCausalLM`, `MuseGlimmerForConditionalGeneration`, `LagunaForCausalLM`; `HrmTextForCausalLM` (for `:half` only) | `LRPUnsupportedError` on entry | Multiplicative output gating adds a third factor to attention that `attn_qk:half` / `attn_av:half` do not decompose; `gated_q_proj` packs the gate inside `q_proj` without a separate module to detach. (`HrmTextForCausalLM` works with `attn_out:detach` in `"cplrp"` / `"relp_ah"`.) |
+| **Non-standard MoE expert implementations** | `GptOssForCausalLM` (`openai/gpt-oss-20b`, clamped SwiGLU), `Llama4ForCausalLM` / `Llama4ForConditionalGeneration`, `JetMoeForCausalLM`, `SwitchTransformersForConditionalGeneration` (ungated ReLU), `DeepseekV4ForCausalLM`, `LLaDA2MoeModelLM` | `LRPUnsupportedError` on entry (for MoE rules & `act:identity`) | Do not use HuggingFace's standard `act_fn(gate) * up` `Experts` module (`_default_apply_gate`). *Workaround:* `["ln:detach", "attn:half"]` or `["ln:detach", "attn_av:detach"]` still works. |
+| **Unbridged gated sub-MLPs inside MoE blocks** | `Glm4MoeForCausalLM`, `Glm4MoeLiteForCausalLM`, `GlmMoeDsaForCausalLM` (`shared_experts`) | `LRPRuntimeError` on forward | The architecture adapter does not bridge `shared_experts`, so its internal activation fires the uncovered-module runtime tripwire rather than silently keeping plain gradients. |
+| **HF-delegated attention without separate Q, K, and V projections** | `T5Gemma2ForConditionalGeneration` (merged self+cross attention), `BD3LM`, `Gemma4ForConditionalGeneration` (shared K/V) | `LRPUnsupportedError` on entry (for attention rules) | When HF computes attention internally without `hook_attn_scores`, LRP scales gradients at separate `q`, `k`, and `v` projection modules; fused QKV or shared K=V projections cannot separate Q/K from V scaling. |
+| **Opaque & multi-stream blocks** (`OpaqueBlockBridge`, `AltUpBlockBridge`) | `RavenForCausalLM` (`tomg-group-umd/huginn-0125`), `RWKV7ForCausalLM`, `Gemma3nForConditionalGeneration` | `LRPUnsupportedError` on entry | Depth-recurrent opaque wrappers and AltUp multi-stream blocks hide internal nonlinearities from the component tree. |
+| **Functional, in-place, or non-`f(0)=0` activations** | Gated MLPs under `enable_compatibility_mode()` (with weight processing); `TransformerBridge.boot_native` MLPs; `nn.Sigmoid`, `nn.Softplus`, `nn.GLU`, or `inplace=True` activations | `LRPRuntimeError` on forward (compat processed) or `LRPUnsupportedError` on entry | Processed compatibility mode and `boot_native` call `F.silu` / `F.gelu` as raw functions rather than hookable `nn.Module`s (*workaround:* use `enable_compatibility_mode(no_processing=True)` or raw weights). Activations with `f(0) != 0` make `f(x) / x` singular at `0`. |
+| **Editing `hook_scale` / `hook_normalized` on a native-path norm, or `original_model(..., labels=...)` on softcap models** | Forward hook mutating `ln1.hook_normalized` on Llama; calling `model.original_model(tokens, labels=tokens)` on Gemma 2 | `LRPRuntimeError` on forward | Editing native-path norm internals bypasses the hooked HF norm module; internal HF loss computation bypasses `unembed` → `logits` softcap rewiring (compute losses from bridge logits instead). |
+
+---
+
+## Conservation, Precision, and Cost
+
+### When relevance sums to the explained logit
+
+In a repository clone, `scripts/lrp_conservation_plot.py` plots summed input relevance against
+the explained logit across templated and random prompts for any model. Exact conservation
+(`sum(input_relevance) == explained_logit`) holds when no other term absorbs relevance:
+
+1. **Biases absorb relevance:** Linear, LayerNorm, and unembedding biases receive their own
+   relevance share (`bias * grad_bias`); input relevance plus all bias relevances equals the
+   logit under `"cplrp"` and `"relp_ah"`. Zero biases to test pure input conservation.
+2. **Softmax and MoE router terms:** `"attnlrp"` and `"relp"` keep the plain attention softmax
+   gradient (AttnLRP's softmax rule in gradient × input form has a bias term), and
+   `routing:half` sends half the routing product's relevance into the MoE router. Thus exact
+   input conservation holds for **`"cplrp"`** (dense and MoE) and **`"relp_ah"`** (dense).
+3. **Precision:**
+   - Use **`float32`** or **`bfloat16`** (in `bfloat16`, LRP gradients match `float64` within
+     ~1%, comparable to ordinary `bfloat16` gradients).
+   - Avoid **`float16`** with `"ln:detach"`: the norm scale-cancellation correction can
+     overflow in `float16` (`lrp_rules` emits an `LRPWarning`).
+   - HuggingFace RMSNorm casts internally to `float32` even on a `float64` model, so `float64`
+     conservation on RMSNorm architectures holds to `~1e-7` relative error.
+4. **Scope:** Only forward computations executed inside `with lrp_rules(model):` receive LRP
+   rules. A KV cache pre-filled outside the block retains ordinary gradients for cached tokens,
+   and concurrent threads sharing the same model instance will observe active rules.
+
+> [!NOTE]
+> LRP relevance is a backward decomposition, not a causal intervention effect. Validate
+> candidate heads, neurons, or circuits identified by LRP with causal interventions such as
+> activation patching or `faithfulness()`.
+
+### Runtime and memory overhead
+
+Outside `with lrp_rules(model):`, zero hooks or checks exist on any path. Entering and exiting
+the context manager walks the module tree once (~1 ms on small models). Inside the block, each
+layer executes ~17 lightweight PyTorch hooks and elementwise autograd nodes (~4–20% forward +
+backward overhead on CPU depending on hidden dimension), and stores one extra activation-sized
+tensor per normalization layer (`y` saved by `_FrozenScaleNorm`, while `act:identity`'s ratio
+`f(x) / x` replaces the activation's own saved tensor).
+
+API: {func}`~transformer_lens.tools.analysis.lrp.lrp_rules`,
+{func}`~transformer_lens.tools.analysis.lrp.lrp_coverage`.
+
+---
 
 ## References
 
 - Ali et al. (2022).
   [XAI for Transformers: Better Explanations through Conservative Propagation](https://arxiv.org/abs/2202.07304).
-  ICML. The LN-rule, the AH-rule and constant gates (CP-LRP).
-- Arras et al. (2025).
-  [A Close Look at Decomposition-based XAI-Methods for Transformer Language Models](https://arxiv.org/abs/2502.15886).
-  Comparison of AttnLRP and CP-LRP across models.
+  ICML. (LN-rule, AH-rule, and CP-LRP constant gates.)
 - Arras, Osman, Müller and Samek (2019).
   [Evaluating Recurrent Neural Network Explanations](https://aclanthology.org/W19-4813/).
-  BlackboxNLP. The Half-rule (LRP-half) for multiplicative gates.
+  BlackboxNLP. (Half-rule for multiplicative gates.)
 - Achtibat et al. (2024).
   [AttnLRP: Attention-Aware Layer-Wise Relevance Propagation for Transformers](https://arxiv.org/abs/2402.05602).
-  ICML. The uniform rule for products of activations, and the softmax rule in gradient × input
-  form.
+  ICML. [LXT library](https://github.com/rachtibat/LRP-eXplains-Transformers).
 - Rezaei Jafari et al. (2024).
   [MambaLRP: Explaining Selective State Space Sequence Models](https://arxiv.org/abs/2406.07592).
-  NeurIPS. The Identity-rule for elementwise activations.
+  NeurIPS. (Identity-rule for elementwise activations.)
+- Arras et al. (2025).
+  [A Close Look at Decomposition-based XAI-Methods for Transformer Language Models](https://arxiv.org/abs/2502.15886).
+  (Empirical comparison of AttnLRP and CP-LRP across model families.)
 - Rezaei Jafari, Eberle, Khakzar and Nanda (2025).
   [RelP: Faithful and Efficient Circuit Discovery in Language Models via Relevance Patching](https://arxiv.org/abs/2508.21258).
   NeurIPS 2025 Mechanistic Interpretability Workshop.

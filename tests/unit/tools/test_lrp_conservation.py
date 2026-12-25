@@ -7,7 +7,7 @@ from typing import Any, Optional
 import pytest
 import torch
 
-from tests.unit.tools.test_lrp import _CONSERVATION_ARCHS, _RELP_AH, _bridge, _tokens
+from tests.unit.tools.test_lrp import _CONSERVATION_ARCHS, _bridge, _tokens
 from transformer_lens.model_bridge import TransformerBridge
 from transformer_lens.model_bridge.generalized_components import (
     AttentionBridge,
@@ -15,12 +15,9 @@ from transformer_lens.model_bridge.generalized_components import (
     NormalizationBridge,
 )
 from transformer_lens.tools.analysis import lrp_rules
-from transformer_lens.tools.analysis.lrp import LRPRule
 
-# The two conserving configurations; the attnlrp default (softmax rule) is not.
-_CP_LRP: list[LRPRule] = ["ln:detach", "attn_av:detach", "attn_out:detach", "mlp:detach"]
-_CP_LRP += ["routing:detach", "expert_mlp:detach", "shared_expert:detach", "act:identity"]
-_PRESETS = {"relp_ah": _RELP_AH, "cp_lrp": _CP_LRP}
+# The two conserving presets; the attnlrp default (softmax rule) is not.
+_PRESETS = {"relp_ah": "relp_ah", "cp_lrp": "cplrp"}
 _DECODERS = [arch for arch in _CONSERVATION_ARCHS if arch not in ("bert", "roberta")]
 # Decoders with biases in their norms, attention and MLPs (and GPT-J in its unembedding).
 _BIASED = ["gpt2", "opt", "neox", "gptj"]
@@ -35,10 +32,11 @@ def _relevance_at(
     with lrp_rules(model, rules), model.hooks(fwd_hooks=[*fwd_hooks, *keep]):
         logit = model(_tokens())[0, -1, 7]
         grads = torch.autograd.grad(logit, [store[name] for name in names], allow_unused=True)
-    relevances = [
+    relevances: list[Optional[torch.Tensor]] = [
         None if grad is None else (store[name] * grad).sum() for name, grad in zip(names, grads)
     ]
-    return relevances, logit.detach()
+    logit_tensor: torch.Tensor = logit.detach()
+    return relevances, logit_tensor
 
 
 def _residual_points(model: TransformerBridge) -> list[str]:
@@ -84,7 +82,7 @@ def test_every_component_passes_on_the_relevance_it_receives(arch: str) -> None:
     components = _components(model)
     names = [name for c in components for name in (c.hook_in.name, c.hook_out.name)]
     private = tuple((name, _clone) for name in names)
-    relevances, logit = _relevance_at(model, _RELP_AH, names, fwd_hooks=private)
+    relevances, logit = _relevance_at(model, "relp_ah", names, fwd_hooks=private)
     checked = []
     for component, relevance_in, relevance_out in zip(
         components, relevances[0::2], relevances[1::2]
@@ -119,7 +117,7 @@ def test_input_and_bias_relevance_add_up_to_the_logit(arch: str, preset: str) ->
     with lrp_rules(model, _PRESETS[preset]), model.hooks(fwd_hooks=keep):
         logit = model(_tokens())[0, -1, 7]
         x_grad, *bias_grads = torch.autograd.grad(logit, [store["x"], *biases], allow_unused=True)
-    absorbed = sum((b * g).sum() for b, g in zip(biases, bias_grads) if g is not None)
+    absorbed = sum((b.detach() * g).sum() for b, g in zip(biases, bias_grads) if g is not None)
     total = (store["x"] * x_grad).sum() + absorbed
     torch.testing.assert_close(total, logit.detach(), rtol=1e-6, atol=1e-7)
     assert abs(float(absorbed)) > 1e-6  # The biases do absorb relevance here.

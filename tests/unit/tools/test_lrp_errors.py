@@ -52,7 +52,7 @@ def _enter(model: TransformerBridge, rules: Any = None) -> None:
         ("ln", r"not the string 'ln'; for a single rule pass \['ln'\]"),
         ((), "nonempty.*pass None for the default"),
         (["ln:detach", "softmax"], "unknown rule 'softmax'"),
-        ("cp-lrp", r"preset name from \('relp', 'attnlrp', 'cplrp'\)"),
+        ("cp-lrp", r"preset name from \('relp', 'relp_ah', 'attnlrp', 'cplrp'\)"),
         (["ah"], "unknown rule 'ah'"),  # Pre-grammar names are not aliased.
         (["ln:freeze"], "unknown rule 'ln:freeze'"),
         (["attn_qk:detach"], "QK\\^T is symmetric"),
@@ -135,25 +135,32 @@ def test_hf_attention_without_separate_projections_raises() -> None:
             _enter(model, rules)
 
 
-def test_keyword_called_norm_raises() -> None:
+def test_keyword_called_norm_matches_positional_and_rejects_missing_input() -> None:
     model = _bridge("llama")
     hf_norm = model.blocks[0].ln1.original_component
     x = torch.randn(1, 3, 32, dtype=torch.float64, requires_grad=True)
     with lrp_rules(model, ["ln:detach"]):
-        with pytest.raises(LRPRuntimeError, match="keyword arguments.*without 'ln:detach'"):
-            hf_norm(hidden_states=x)
+        pos_grad = torch.autograd.grad(hf_norm(x).sum(), x)[0]
+        kw_grad = torch.autograd.grad(hf_norm(hidden_states=x).sum(), x)[0]
+        torch.testing.assert_close(kw_grad, pos_grad, rtol=0, atol=1e-12)
 
 
-def test_experts_called_with_keywords_raise() -> None:
+def test_experts_called_with_keywords_match_positional_and_reject_missing_arg() -> None:
     model = _bridge("mixtral", dtype=torch.float32)
     experts: Any = model.blocks[0].mlp.original_component.experts
     if isinstance(experts, GeneralizedComponent):
         experts = experts.original_component
+    x = torch.randn(3, 32, requires_grad=True)
+    idx = torch.tensor([[0, 1], [1, 2], [2, 3]])
+    weights = torch.full((3, 2), 0.5, requires_grad=True)
     with lrp_rules(model, ["expert_mlp:half"]):
-        with pytest.raises(
-            LRPRuntimeError, match="not called positionally.*without 'expert_mlp:half'"
-        ):
-            experts(hidden_states=torch.zeros(3, 32))
+        pos_grad = torch.autograd.grad(experts(x, idx, weights).sum(), x)[0]
+        kw_grad = torch.autograd.grad(
+            experts(hidden_states=x, top_k_index=idx, top_k_weights=weights).sum(), x
+        )[0]
+        torch.testing.assert_close(kw_grad, pos_grad, rtol=0, atol=1e-6)
+        with pytest.raises(LRPRuntimeError, match="could not locate argument 0"):
+            experts()
 
 
 def test_bypassed_rules_name_the_component_and_the_remedy() -> None:
@@ -202,7 +209,7 @@ def test_explicit_rule_without_sites_warns() -> None:
 
 @pytest.mark.parametrize(
     "rules",
-    [None, "relp", "attnlrp", "cplrp"],  # cplrp is what the docs recommend for GPT-2.
+    [None, "relp", "relp_ah", "attnlrp", "cplrp"],
 )
 def test_documented_presets_do_not_warn_on_models_lacking_an_operation(rules: Any) -> None:
     assert not _lrp_warnings(_bridge("gpt2"), rules)  # No gated MLP for 'half' or 'gate'.

@@ -15,7 +15,7 @@ from transformer_lens.tools.analysis.lrp import (
     ALL_RULES,
     DEFAULT_RULES,
     LRPConfigError,
-    compress_keys,
+    _compress_keys,
 )
 
 
@@ -54,7 +54,7 @@ def test_survey_collects_unsupported_components_instead_of_raising() -> None:
 
 
 def test_survey_reports_structurally_refused_components_per_rule() -> None:
-    # LFM2 alternates a gated short convolution with attention: a token mixer outside 'ah'.
+    # LFM2 alternates a gated short convolution with attention: a mixer outside the rules.
     model = _bridge("lfm2", dtype=torch.float32)
     coverage = lrp_coverage(model, ["ln:detach", "attn_av:detach"])
     assert not coverage.ok and not coverage.unsupported["ln:detach"]
@@ -63,7 +63,7 @@ def test_survey_reports_structurally_refused_components_per_rule() -> None:
 
 
 def test_survey_drops_applied_sites_a_structural_refusal_overrules() -> None:
-    # HRM-Text gates each attention output: attn_half would install but still be wrong.
+    # HRM-Text gates each attention output: attn:half would install but still be wrong.
     model = _bridge("hrm_text")
     coverage = lrp_coverage(model, ["attn:half"])
     assert not coverage.ok
@@ -114,44 +114,29 @@ def test_site_prefixes_expand_to_every_defined_rule_under_them() -> None:
     assert set(expanded.applied) == {"shared_expert_out:half", "shared_expert_mlp:half"}
 
 
-@pytest.mark.parametrize(
-    "arch, expectations",
-    [
-        ("gpt2", {"pre": 4, "post": 0, "attn": 0, "final": 1, "other": 0}),
-        ("qwen3", {"pre": 4, "post": 0, "attn": 4, "final": 1, "other": 0}),
-        ("gemma2", {"pre": 4, "post": 4, "attn": 0, "final": 1, "other": 0}),
-    ],
-)
-def test_norm_groups_classify_structurally(arch: str, expectations: dict) -> None:
-    coverage = lrp_coverage(_bridge(arch), ["ln:detach"])
-    counts = {group: len(coverage.norms(group)) for group in expectations}
-    assert counts == expectations
-    # Every applied norm lands in exactly one group: the accessor partitions the sites.
-    grouped = [name for group in expectations for name in coverage.norms(group)]
-    assert sorted(grouped) == sorted(coverage.applied["ln:detach"])
-    assert all(name.endswith("_post") for name in coverage.norms("post"))
+def test_survey_discovers_post_and_attention_internal_norms_and_round_trips_filters() -> None:
+    assert len(lrp_coverage(_bridge("gpt2"), ["ln:detach"]).applied["ln:detach"]) == 5
 
+    gemma_norms = lrp_coverage(_bridge("gemma2"), ["ln:detach"]).applied["ln:detach"]
+    assert len(gemma_norms) == 9
+    assert sum(name.endswith("_post") for name in gemma_norms) == 4
 
-def test_norm_groups_include_attention_internal_norms() -> None:
-    # Qwen3's q/k norms and DeepSeek's bottleneck norms are submodules of attention.
-    coverage = lrp_coverage(_bridge("qwen3"), ["ln:detach"])
-    assert {name.rsplit(".", 1)[-1] for name in coverage.norms("attn")} == {"q_norm", "k_norm"}
-    coverage = lrp_coverage(_bridge("deepseek_v2", dtype=torch.float32), ["ln:detach"])
-    kinds = {name.rsplit(".", 1)[-1] for name in coverage.norms("attn")}
-    assert kinds == {"q_a_layernorm", "kv_a_layernorm"}
-
-
-def test_norm_groups_feed_filters_round_trip() -> None:
-    model = _bridge("qwen3")
-    coverage = lrp_coverage(model, ["ln:detach"])
-    keep = coverage.norms("pre") + coverage.norms("final")
-    with lrp_rules(model, ["ln:detach"], filters={"ln:detach": keep}) as sites:
+    qwen = _bridge("qwen3")
+    qwen_norms = lrp_coverage(qwen, ["ln:detach"]).applied["ln:detach"]
+    assert len(qwen_norms) == 9
+    attn_norms = [name for name in qwen_norms if ".attn." in name]
+    assert {name.rsplit(".", 1)[-1] for name in attn_norms} == {"q_norm", "k_norm"}
+    keep = [name for name in qwen_norms if ".attn." not in name]
+    with lrp_rules(qwen, ["ln:detach"], filters={"ln:detach": keep}) as sites:
         assert sorted(sites["ln:detach"]) == sorted(keep)
-    assert "[pre]" in coverage.detail() and "[attn]" in coverage.detail()
-    with pytest.raises(LRPConfigError, match="unknown norm group 'qk'"):
-        coverage.norms("qk")
+
+    deepseek_norms = lrp_coverage(
+        _bridge("deepseek_v2", dtype=torch.float32), ["ln:detach"]
+    ).applied["ln:detach"]
+    leaf_names = {name.rsplit(".", 1)[-1] for name in deepseek_norms}
+    assert {"q_a_layernorm", "kv_a_layernorm"} <= leaf_names
 
 
 def test_compress_keys_collapses_consecutive_blocks_per_suffix() -> None:
     keys = ["blocks.0.ln1", "blocks.1.ln1", "blocks.3.ln1", "ln_final", "blocks.2.attn"]
-    assert compress_keys(keys) == "blocks.0-1.ln1, blocks.3.ln1, blocks.2.attn, ln_final"
+    assert _compress_keys(keys) == "blocks.0-1.ln1, blocks.3.ln1, blocks.2.attn, ln_final"

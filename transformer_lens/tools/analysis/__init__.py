@@ -33,13 +33,13 @@ Tools:
       the ``logit_readout`` kernel that reads any ``d_model`` vector through the
       real final norm, unembedding and adapter output transform, chunked over
       the vocabulary with target ranks, top-k and vocabulary subsets.
-    - lrp: LRP rules (``site:effect``, e.g. ``ln:detach``, ``attn_av:detach``,
-      ``mlp:half``, ``act:identity``) for backward passes: a context manager
-      under which gradients become layer-wise relevance propagation gradients, so
-      activation times gradient at any hook point is relevance and attribution
-      patching becomes relevance patching (RelP). Forward outputs are unchanged.
-      ``lrp_coverage`` surveys what the rules would cover on a model without
-      raising at the first unsupported component.
+    - lrp: Layer-wise relevance propagation (LRP) rules (``site:effect``, plus
+      presets ``"attnlrp"``, ``"cplrp"``, ``"relp"``, and ``"relp_ah"``) for
+      backward passes: a context manager under which gradients become LRP
+      gradients, so ``activation * gradient`` at a hook point gives relevance
+      and attribution patching becomes relevance patching (RelP). Forward
+      outputs are bit-identical. ``lrp_coverage`` surveys which components a
+      rule set covers on a model without raising on unsupported modules.
     - projection_kernel: Basis-invariant subspace overlap and TransformerBridge
       attention-head OQ/OK/OV affinity.
     - sparse_probing: Leakage-safe k-sparse binary probes over supplied

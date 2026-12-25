@@ -26,14 +26,12 @@ import torch  # noqa: E402
 from transformer_lens.model_bridge import TransformerBridge  # noqa: E402
 from transformer_lens.tools.analysis import lrp_rules  # noqa: E402
 
-# Label -> rules for lrp_rules ("plain" means no rules) and a fixed colour per series.
-_RELP_AH = ["ln:detach", "attn_av:detach", "attn_out:detach", "mlp:half", "routing:half"]
-_RELP_AH += ["expert_mlp:half", "shared_expert:half", "act:identity"]
+# Label -> preset/rules for lrp_rules ("plain" means no rules) and a fixed colour per series.
 SERIES: dict[str, tuple[Any, str]] = {
     "gradient x input": ("plain", "#2a78d6"),
-    "RelP (AH-rule)": (_RELP_AH, "#eb6834"),
+    "RelP (AH-rule)": ("relp_ah", "#eb6834"),
     "CP-LRP": ("cplrp", "#1baf7a"),
-    "AttnLRP (default)": (None, "#eda100"),
+    "AttnLRP (default)": ("attnlrp", "#eda100"),
 }
 _NAMES = ["Mary", "John", "Tom", "James", "Dan", "Sid", "Amy", "Martin", "Anna", "Paul"]
 _PLACES = ["shops", "park", "school", "station", "office", "market"]
@@ -85,8 +83,8 @@ def _relevance(
         explained = logits.gather(-1, logits.argmax(-1, keepdim=True)).squeeze(-1)
         # Sequences do not interact, so one backward of the sum gives each its own gradient.
         (grad,) = torch.autograd.grad(explained.sum(), store["x"])
-    relevance = (store["x"] * grad).flatten(1).sum(1)
-    return relevance.detach().double().cpu(), explained.detach().double().cpu()
+    relevance = (store["x"].double() * grad.double()).flatten(1).sum(1)
+    return relevance.detach().cpu(), explained.detach().double().cpu()
 
 
 def main() -> None:
@@ -128,8 +126,8 @@ def main() -> None:
     ax.plot([low, high], [low, high], color="#898781", linewidth=1, label="y = x (conserved)")
     for label, (_, colour) in SERIES.items():
         relevance, logit = results[label]
-        # Rings for the default, so CP-LRP's coinciding points do not hide it.
-        ring = label.startswith("default")
+        # Open rings for CP-LRP so both y = x series (RelP with AH-rule and CP-LRP) stay visible.
+        ring = label == "CP-LRP"
         ax.scatter(
             logit,
             relevance,

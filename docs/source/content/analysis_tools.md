@@ -15,7 +15,7 @@ the [4.0 migration guide](migrating_to_v4.md) for existing `HookedTransformer` c
 |---|---|---|---|
 | Which components contribute to an answer's logit? | **Direct Logit Attribution (DLA)** | A prompt or activation cache, answer token, and optional comparison token → labeled logit contributions. | A decomposition of the residual-stream readout for that run. |
 | Which activation, if restored from the clean run, recovers the answer, and how sure am I per cell? | **Activation Patching** | Corrupted tokens, a clean cache and a metric → a grid of patched-metric values; with `reduce="none"` the per-example values plus mean, standard error, bootstrap interval and permutation p-value per cell. | The measured effect of one causal intervention per cell, with its uncertainty across the prompt batch. |
-| Which input tokens or activations carry the relevance for an output, under a conservative attribution? | **LRP rules** | A `with lrp_rules(model):` block around any gradient computation (presets: RelP with the AH-rule, RelP, AttnLRP, CP-LRP) → LRP gradients; `activation * gradient` at a hook point is its relevance, and attribution patching becomes relevance patching (RelP). | A decomposition of the explained output over inputs or activations that sums to that output on a bias-free model; not a causal effect. |
+| Which input tokens or activations carry the relevance for an output, under a more faithful attribution? | **LRP rules** | A `with lrp_rules(model):` block around any gradient computation (presets: `"attnlrp"`, `"cplrp"`, `"relp_ah"`, `"relp"`) → LRP gradients; `activation * gradient` at a hook point is its relevance, and attribution patching becomes relevance patching (RelP). | A decomposition of the explained output over inputs or activations that sums to that output on a bias-free model (under `"cplrp"` or `"relp_ah"`); not a causal effect. |
 | Which activations or paths should I investigate with patching? | **Attribution Patching** | Aligned clean/corrupt token pairs and a differentiable scalar metric → signed node or edge scores. | A first-order estimate of the effect of replacing corrupt activations with clean ones. |
 | Does a particular head-to-head route affect my metric? | **Direct Path Patching** | Clean/corrupt caches, a source head, and a metric → destination-head patch scores. | The measured effect of patching that one path, with every other reader of the source head left on its corrupted output. |
 | What does each layer "predict", and where does a token's rank change? | **Logit Lens** | A prompt or activation cache, optional target tokens, top-k or a vocabulary subset → per-layer logits, log-probabilities, ranks and entropy. | What the residual stream reads as through the real final norm and unembedding; the final entry reproduces the model's own logits. |
@@ -230,10 +230,11 @@ API: {func}`~transformer_lens.tools.analysis.attribution_patching.faithfulness`.
 gradients, `run_with_cache(..., incl_bwd=True)`, backward hooks and `attribution_patch` all
 use LRP rules, spelled `site:effect` (`ln:detach` is the LN-rule, `attn_av:detach` the
 AH-rule, `mlp:half` the uniform rule on gated MLPs, `act:identity` the Identity-rule); the
-presets `"attnlrp"` (the default), `"relp"` and `"cplrp"` name the literature rule sets.
-With `"cplrp"`, the input relevance of a bias-free model sums to the explained logit;
-biases, the MoE router under `routing:half` and AttnLRP's softmax rule absorb part of it.
-See [LRP rules](lrp.md) for the rule matrix, recipes, preset choice and the support table.
+presets `"attnlrp"` (the default), `"cplrp"`, `"relp_ah"` and `"relp"` name the literature
+rule sets. With `"cplrp"` (dense or MoE) or `"relp_ah"` (dense), the input relevance of a
+bias-free model sums to the explained logit; biases, the MoE router under `routing:half` and
+AttnLRP's softmax rule absorb part of it. See [LRP rules](lrp.md) for the IOI walkthrough,
+preset comparison, rule matrix, and supported/unsupported architecture tables.
 
 API: {func}`~transformer_lens.tools.analysis.lrp.lrp_rules`.
 

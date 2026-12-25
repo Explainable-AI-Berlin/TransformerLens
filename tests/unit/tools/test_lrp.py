@@ -174,16 +174,11 @@ _MODELS: dict[str, tuple[str, Callable[[], Any]]] = {
 }
 
 
-_ATTN_LRP: list[LRPRule] = ["ln:detach", "attn:half", "mlp:half", "routing:half"]
-_ATTN_LRP += ["expert_mlp:half", "shared_expert:half", "act:identity"]
-_CP_LRP: list[LRPRule] = ["ln:detach", "attn_av:detach", "attn_out:detach", "mlp:detach"]
-_CP_LRP += ["routing:detach", "expert_mlp:detach", "shared_expert:detach", "act:identity"]
+_ATTN_LRP = "attnlrp"
+_CP_LRP = "cplrp"
+_RELP_AH = "relp_ah"
 _MOE_HALF: list[LRPRule] = ["mlp:half", "routing:half", "expert_mlp:half"]
 _MOE_HALF += ["shared_expert:half", "act:identity"]
-# RelP with the AH-rule: the conserving configuration (the attnlrp default is not).
-_RELP_AH: list[LRPRule] = ["ln:detach", "attn_av:detach", "attn_out:detach", "mlp:half"]
-_RELP_AH += ["routing:half", "expert_mlp:half", "shared_expert_out:half"]
-_RELP_AH += ["shared_expert_mlp:half", "act:identity"]
 
 
 def _bridge(
@@ -273,7 +268,7 @@ def test_relp_with_ah_rule_conserves_the_logit_of_encoder_decoders(arch: str) ->
 def test_dropping_any_rule_breaks_conservation(arch: str) -> None:
     model = _bridge(arch, bias_free=True)
     with lrp_rules(model, _RELP_AH) as sites:
-        used = [rule for rule in _RELP_AH if sites[rule]]
+        used = [rule for rule, applied in sites.items() if applied]
     for dropped in used:
         x, grad, logit = _input_grad(model, [rule for rule in used if rule != dropped])
         assert abs((x * grad).sum() - logit) > 1e-5, dropped
@@ -543,7 +538,9 @@ def _lxt_moe_twin(arch: str, **kwargs: Any) -> nn.Module:
 def test_moe_rules_match_lxt_style_experts(arch: str) -> None:
     # The bridge runs HF's grouped-matmul experts; the oracle the eager loop.
     model = _bridge(arch, dtype=torch.float32)
-    _, grad, _ = _input_grad(model, _MOE_HALF)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", category=UserWarning)
+        _, grad, _ = _input_grad(model, _MOE_HALF)
     _, plain, _ = _input_grad(model, "plain")
     twin = _lxt_moe_twin(arch, dtype=torch.float32)
     oracle = _hf_input_grad(twin)
@@ -558,8 +555,10 @@ def test_moe_hook_point_gradients_match_lxt_style_products() -> None:
     points = ["experts", "shared_expert", "shared_expert_gate"]
     cached: dict[str, torch.Tensor] = {}
     keep = lambda g, hook: cached.update({hook.name.split(".")[-2]: g})
-    with model.hooks(bwd_hooks=[(f"blocks.0.mlp.{p}.hook_out", keep) for p in points]):
-        _input_grad(model, _MOE_HALF)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", category=UserWarning)
+        with model.hooks(bwd_hooks=[(f"blocks.0.mlp.{p}.hook_out", keep) for p in points]):
+            _input_grad(model, _MOE_HALF)
     twin: Any = _lxt_moe_twin("qwen2_moe")
     block, outputs = twin.model.layers[0].mlp, {}
     for point in points:
@@ -750,7 +749,7 @@ def test_relp_edge_scores_add_up_to_node_scores(arch: str, atol: float, rules: A
         assert edges.node_scores[node] == pytest.approx(score, abs=atol)
     qk = [s for (_, r), s in edges.edge_scores.items() if r.kind in ("q_input", "k_input")]
     # The AH-rule zeroes the q and k edges; the attnlrp default (None) halves them.
-    assert qk and all(score == 0 for score in qk) == (rules is _RELP_AH)
+    assert qk and all(score == 0 for score in qk) == (rules == _RELP_AH)
 
 
 @pytest.mark.parametrize(
@@ -783,6 +782,8 @@ def test_preset_names_select_their_rule_lists() -> None:
     assert torch.equal(by_name, by_default)
     with lrp_rules(model, "relp") as sites:
         assert "attn_av:half" not in sites and sites["mlp:half"]
+    with lrp_rules(model, "relp_ah") as sites:
+        assert sites["attn_av:detach"] and sites["mlp:half"]
     with lrp_rules(model, "cplrp") as sites:
         assert sites["attn_av:detach"] and sites["mlp:detach"]
 
@@ -898,8 +899,9 @@ def test_yields_the_components_each_rule_covers() -> None:
     with lrp_rules(_bridge("llama")) as sites:
         assert "ln_final" in sites["ln:detach"]
         assert all(site.startswith("blocks.") for site in sites["mlp:half"] + sites["attn_av:half"])
-    with lrp_rules(_bridge("gpt2"), ["ln:detach", "mlp:half"]) as sites:
-        assert sites["mlp:half"] == []  # No gated MLP: the rule has nothing to act on.
+    with pytest.warns(UserWarning, match="mlp:half"):
+        with lrp_rules(_bridge("gpt2"), ["ln:detach", "mlp:half"]) as sites:
+            assert sites["mlp:half"] == []  # No gated MLP: the rule has nothing to act on.
 
 
 def _frozen_rms_norm(self: Any, x: torch.Tensor) -> torch.Tensor:
@@ -1119,3 +1121,45 @@ def test_one_module_with_two_roles_raises() -> None:
     with pytest.raises(NotImplementedError, match="two rules"):
         with lrp_rules(model, ["ln:detach", "attn_av:detach", "mlp:detach", "act:identity"]):
             pass
+
+
+def test_modifying_bwd_hooks_and_prepended_fwd_hooks_preserve_lrp_scaling() -> None:
+    model = _bridge("llama")
+    _, baseline_lrp, _ = _input_grad(model, ["mlp:half"])
+
+    # 1. A gradient-modifying bwd_hook on a rule HookPoint (mlp.hook_post) must still
+    #    have the LRP 0.5 scaling applied upstream rather than bypassing _RedirectGrad.
+    bwd_scale = [("blocks.0.mlp.hook_post", lambda g, hook: g * 3.0)]
+    store: dict[str, torch.Tensor] = {}
+    keep = [("blocks.0.hook_in", lambda t, hook: store.update(x=t))]
+    with lrp_rules(model, ["mlp:half"]), model.hooks(fwd_hooks=keep, bwd_hooks=bwd_scale):
+        logit = model(_tokens())[0, -1, 7]
+        (scaled_grad,) = torch.autograd.grad(logit, store["x"])
+
+    # Compare against scaling the same tensor on a plain bridge with an explicit 0.5 * 3.0 oracle
+    # on block 0 and 0.5 on block 1.
+    plain_model = _bridge("llama")
+    oracle_bwd = [
+        ("blocks.0.mlp.hook_post", lambda g, hook: g * 1.5),
+        ("blocks.1.mlp.hook_post", lambda g, hook: g * 0.5),
+    ]
+    store_oracle: dict[str, torch.Tensor] = {}
+    keep_oracle = [("blocks.0.hook_in", lambda t, hook: store_oracle.update(x=t))]
+    with plain_model.hooks(fwd_hooks=keep_oracle, bwd_hooks=oracle_bwd):
+        logit_oracle = plain_model(_tokens())[0, -1, 7]
+        (oracle_grad,) = torch.autograd.grad(logit_oracle, store_oracle["x"])
+    torch.testing.assert_close(scaled_grad, oracle_grad, rtol=0, atol=1e-12)
+
+    # 2. A user fwd_hook registered with prepend=True inside lrp_rules still sees the
+    #    rule-adjusted tensor (pre-scaled product gradient) and preserves upstream LRP grads.
+    stashed: dict[str, torch.Tensor] = {}
+    with lrp_rules(model, ["mlp:half"]):
+        handle = model.hook_dict["blocks.0.mlp.hook_post"].add_hook(
+            lambda act, hook: (stashed.update(post=act), None)[1], dir="fwd", prepend=True
+        )
+        try:
+            _, prepended_lrp, _ = _input_grad(model, "plain")
+        finally:
+            handle.hook.remove()
+            model.hook_dict["blocks.0.mlp.hook_post"].fwd_hooks.clear()
+    torch.testing.assert_close(prepended_lrp, baseline_lrp, rtol=0, atol=1e-12)

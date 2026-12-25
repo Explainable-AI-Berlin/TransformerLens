@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ast
 import math
+import pathlib
 import warnings
 from typing import Any, Callable
 
@@ -28,7 +30,14 @@ from transformer_lens.model_bridge.sources._bridge_builder import (
     build_bridge_from_module,
 )
 from transformer_lens.tools.analysis import lrp_rules
-from transformer_lens.tools.analysis.lrp import _FrozenScaleNorm, _ratio, _Rewire
+from transformer_lens.tools.analysis.lrp import (
+    _ACTIVATION_PATHS,
+    _HF_ACTIVATIONS,
+    _TORCH_ACTIVATIONS,
+    _FrozenScaleNorm,
+    _ratio,
+    _RedirectGrad,
+)
 
 # Rebuilt attention not in test_lrp.py: ALiBi (Bloom, MPT) and CodeGen's partial rotary.
 _FAMILIES: dict[str, tuple[str, Callable[[], Any]]] = {
@@ -181,7 +190,7 @@ def test_identity_rule_passes_the_gradient_as_f_over_x(act: Callable, ratio: Cal
     base[0, 0, :2] = 0.0
     x = base.transpose(0, 2).requires_grad_()  # Batched and non-contiguous.
     y = act(x)
-    out = _Rewire.apply(y.detach(), x, _ratio(y, x))
+    out = _RedirectGrad.apply(y.detach(), x, _ratio(y, x))
     assert torch.equal(out, y.detach())
     upstream = torch.randn_like(out)
     (grad,) = torch.autograd.grad((out * upstream).sum(), x)
@@ -263,7 +272,11 @@ def test_ln_rule_keeps_norm_parameter_gradients_ordinary(arch: str) -> None:
 
 
 def _scale_names(model: TransformerBridge) -> list[str]:
-    return [m.hook_scale.name for m in model.modules() if isinstance(m, NormalizationBridge)]
+    return [
+        m.hook_scale.name
+        for m in model.modules()
+        if isinstance(m, NormalizationBridge) and m.hook_scale.name is not None
+    ]
 
 
 def test_ln_rule_holds_an_edited_python_path_scale_constant() -> None:
@@ -297,3 +310,97 @@ def test_backward_hooks_on_norm_internals_leave_the_rule_in_place(arch: str) -> 
     assert set(seen) == set(points) and seen[points[0]].abs().sum() > 0
     # The fallback moves plain gradients by the same ~7e-8 (HF RMSNorm runs in float32).
     torch.testing.assert_close(grad, expected, rtol=1e-6, atol=2e-7)
+
+
+# HF activation classes intentionally excluded from act:identity because f(0) != 0.
+_EXCLUDED_HF_ACTIVATIONS = frozenset({"LaplaceActivation", "SqrtSoftplusActivation", "Sigmoid"})
+# Non-MLP ACT2FN attributes in supported architectures (MLM head covered via between(); MoE routers).
+_NON_MLP_ACT_ATTRS = frozenset({"transform_act_fn", "score_fn"})
+
+
+def test_all_hf_activations_are_classified_for_identity_rule() -> None:
+    """Flag any new activation class added to transformers.activations on an upstream bump."""
+    hf_act = transformers.activations
+    discovered: dict[str, type[nn.Module]] = {
+        name: obj
+        for name, obj in vars(hf_act).items()
+        if isinstance(obj, type) and issubclass(obj, nn.Module) and obj is not nn.Module
+    }
+    for entry in hf_act.ACT2CLS.values():
+        cls = entry[0] if isinstance(entry, tuple) else entry
+        if isinstance(cls, type) and issubclass(cls, nn.Module):
+            discovered[cls.__name__] = cls
+
+    unclassified: list[str] = []
+    for name, cls in sorted(discovered.items()):
+        allowed = name in _HF_ACTIVATIONS or issubclass(cls, _TORCH_ACTIVATIONS)
+        excluded = name in _EXCLUDED_HF_ACTIVATIONS
+        if not allowed and not excluded:
+            unclassified.append(name)
+            continue
+        # Verify f(0) == 0 (within xIELU's 1e-6 eps) for allowed zero-arg activations,
+        # and f(0) != 0 for excluded ones.
+        try:
+            instance = cls()
+        except TypeError:
+            continue
+        with torch.no_grad():
+            f0 = abs(float(instance(torch.zeros(1)).item()))
+        if allowed:
+            assert f0 <= 1e-5, f"{name} is in _HF_ACTIVATIONS/_TORCH_ACTIVATIONS but |f(0)| = {f0}"
+        else:
+            assert f0 > 1e-4, f"{name} has f(0) ~= 0 ({f0}); consider adding to _HF_ACTIVATIONS"
+
+    assert not unclassified, (
+        f"New activation class(es) in transformers.activations: {unclassified}. "
+        "Add f(0) = 0 elementwise activations to _HF_ACTIVATIONS in lrp.py, or non-zero-origin "
+        "ones to _EXCLUDED_HF_ACTIVATIONS."
+    )
+
+
+def test_supported_architectures_use_known_activation_attributes() -> None:
+    """Flag any new self.<attr> = ACT2FN[...] attribute across supported HF architectures."""
+    from transformer_lens.factories.architecture_adapter_factory import (
+        SUPPORTED_ARCHITECTURES,
+    )
+
+    known_leaf_attrs = {path.split(".")[-1] for path in _ACTIVATION_PATHS} | _NON_MLP_ACT_ATTRS
+    supported = set(SUPPORTED_ARCHITECTURES)
+    models_dir = pathlib.Path(transformers.__file__).resolve().parent / "models"
+    unknown_attrs: list[tuple[str, str, str]] = []
+
+    # Parse modeling_*.py files via AST without importing them (avoids loading 140+ HF
+    # modules into sys.modules or triggering their import-time torch.jit.script decorators).
+    for modeling_file in sorted(models_dir.glob("*/modeling_*.py")):
+        source = modeling_file.read_text(encoding="utf-8", errors="ignore")
+        if "ACT2FN" not in source and "ACT2CLS" not in source:
+            continue
+        tree = ast.parse(source)
+        defined_classes = {n.name for n in tree.body if isinstance(n, ast.ClassDef)}
+        matched_archs = sorted(defined_classes & supported)
+        if not matched_archs:
+            continue
+        arch_label = matched_archs[0]
+        for node in tree.body:
+            if not isinstance(node, ast.ClassDef):
+                continue
+            for sub in ast.walk(node):
+                if not isinstance(sub, ast.Assign):
+                    continue
+                rhs = ast.unparse(sub.value)
+                if "ACT2FN" not in rhs and "ACT2CLS" not in rhs:
+                    continue
+                for target in sub.targets:
+                    if (
+                        isinstance(target, ast.Attribute)
+                        and isinstance(target.value, ast.Name)
+                        and target.value.id == "self"
+                        and target.attr not in known_leaf_attrs
+                    ):
+                        unknown_attrs.append((arch_label, node.name, target.attr))
+
+    assert not unknown_attrs, (
+        f"Found ACT2FN/ACT2CLS attribute(s) not in _ACTIVATION_PATHS: {unknown_attrs}. "
+        "Add MLP activation attribute paths to _ACTIVATION_PATHS in lrp.py (or non-MLP ones to "
+        "_NON_MLP_ACT_ATTRS)."
+    )
