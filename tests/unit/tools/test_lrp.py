@@ -1069,6 +1069,66 @@ def test_vision_language_model() -> None:
     assert "vision_projector" in sites["act:identity"] and torch.isfinite(grad).all()
 
 
+def test_gemma3_multimodal_linear_vision_projector() -> None:
+    """Gemma 3 multimodal's VisionProjectionBridge is AvgPool2d + RMSNorm + matmul (no activation)."""
+    torch.manual_seed(0)
+    text = transformers.Gemma3TextConfig(
+        vocab_size=64,
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=8,
+    )
+    vision = transformers.SiglipVisionConfig(
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        image_size=28,
+        patch_size=14,
+    )
+    setattr(vision, "vision_use_head", False)
+    config = transformers.Gemma3Config(
+        text_config=text,
+        vision_config=vision,
+        image_token_index=49,
+        mm_tokens_per_image=4,
+    )
+    hf_model = transformers.Gemma3ForConditionalGeneration(config).double().eval()
+    # Gemma3MultiModalProjector zero-initializes mm_input_projection_weight at fresh init.
+    torch.nn.init.normal_(hf_model.model.multi_modal_projector.mm_input_projection_weight, std=0.1)
+    model = build_bridge_from_module(
+        hf_model, "Gemma3ForConditionalGeneration", hf_config=config, tokenizer=None, device="cpu"
+    ).eval()
+
+    # 1. Text-only pass (vision tower and linear/norm projector unused) succeeds and conserves.
+    with torch.no_grad():
+        for name, param in model.named_parameters():
+            if name.endswith("bias"):
+                param.zero_()
+    store: dict[str, torch.Tensor] = {}
+    keep = [("embed.hook_out", lambda t, hook: store.update(x=t))]
+    with lrp_rules(model, "cplrp") as sites, model.hooks(fwd_hooks=keep):
+        logit = model(_tokens())[0, -1, 7]
+        (grad,) = torch.autograd.grad(logit, store["x"])
+    assert "vision_projector" not in sites["act:identity"]
+    assert any("mm_soft_emb_norm" in site for site in sites["ln:detach"])
+    torch.testing.assert_close((store["x"] * grad).sum(), logit.detach(), rtol=1e-6, atol=1e-7)
+
+    # 2. Image + text pass differentiates cleanly back to pixel_values under default attnlrp.
+    mm_tokens = _tokens()[:1].clone()
+    mm_tokens[0, 1:5] = 49
+    token_type_ids = torch.zeros_like(mm_tokens)
+    token_type_ids[0, 1:5] = 1
+    pixels = torch.randn(1, 3, 28, 28, dtype=torch.float64, requires_grad=True)
+    with lrp_rules(model):
+        mm_logit = model(mm_tokens, pixel_values=pixels, token_type_ids=token_type_ids)[0, -1, 7]
+        (pixel_grad,) = torch.autograd.grad(mm_logit, pixels)
+    assert torch.isfinite(pixel_grad).all() and pixel_grad.abs().sum() > 0
+
+
 def test_constant_gate_on_gated_attention_outputs() -> None:
     # HRM-Text multiplies each attention output by sigmoid(gate_proj(x)); with that gate and the
     # MLP gates constant, the bias-free model is linear in its input.

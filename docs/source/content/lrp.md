@@ -318,9 +318,10 @@ with lrp_rules(model, "attnlrp") as sites:
     print(sites["ln:detach"])  # ['blocks.0.ln1', 'blocks.0.ln2', ..., 'ln_final']
 ```
 
-Conflicting effects on the same site (`mlp:half` with `mlp:detach`), duplicate selection via a
-prefix (`attn:half` with `attn_qk:half`), and the inert pair `attn_av:detach` + `attn_qk:half`
-raise `LRPConfigError`. Forward-only calls (`torch.no_grad()`, `torch.inference_mode()`,
+Opposing effects on the same component (`mlp:half` with `mlp:detach`, or the inert pair
+`attn_av:detach` + `attn_qk:half`) and duplicate selection via a prefix (`attn:half` with
+`attn_qk:half`) raise `LRPConfigError` unless `filters` partition opposing effects onto
+disjoint components. Forward-only calls (`torch.no_grad()`, `torch.inference_mode()`,
 `model.generate()`) run unchanged inside the block; nesting `lrp_rules` on the same model or
 running a double backward raises `RuntimeError`.
 
@@ -348,7 +349,51 @@ with lrp_rules(
   is active, `act:identity` automatically covers that component's gate activation.
 - Special non-component sites match their display names in `sites`: `"MLM head activation"` and
   `"final-logit softcap"`.
-- Any filtered rule set is an ablation configuration where relevance conservation does not hold.
+- Any filtered rule set is an ablation configuration where relevance conservation does not hold
+  (unless every branch uses a conservative rule set).
+
+### Mixing rules across vision and language branches
+
+In multimodal models (`Gemma3ForConditionalGeneration`, `LlavaForConditionalGeneration`,
+`Qwen2_5_VLForConditionalGeneration`, `Qwen3VLForConditionalGeneration`,
+`Mistral3ForConditionalGeneration`, `Idefics3ForConditionalGeneration`), all vision-side
+components — including unbridged norms discovered in the projector or vision tower — have
+canonical names starting with `"vision_"` (`vision_encoder.*` and `vision_projector.*`), while
+language-backbone components live under `blocks.*` and `ln_final` (inspectable via
+`lrp_coverage(model).detail()`).
+
+Because conflict checks run per component when `filters` are supplied, you can assign different
+presets' rules to each modality in a single pass — for example, running **AttnLRP**
+(`attn:half` + `mlp:half`) on a RoPE/gated-MLP language decoder while running **CP-LRP**
+(`attn_av:detach`) on a ViT/SigLIP vision encoder:
+
+```python
+is_vision = lambda name: name.startswith("vision_")
+is_lang = lambda name: not is_vision(name)
+
+# Shared LN-rule and Identity-rule everywhere; AttnLRP on language, CP-LRP on vision:
+rules = ["ln:detach", "act:identity", "attn:half", "mlp:half", "attn_av:detach"]
+filters = {
+    "attn:half": is_lang,
+    "attn_av:detach": is_vision,
+}
+
+with lrp_rules(model, rules, filters=filters) as sites:
+    logits = model(input_ids, pixel_values=pixel_values)
+    ...
+```
+
+*(If the vision encoder also uses gated MLPs, add `"mlp:detach"` to `rules` and include
+`"mlp:half": is_lang, "mlp:detach": is_vision` in `filters`.)*
+
+You can also restrict LRP strictly to one modality — for instance, applying AttnLRP only to the
+language backbone while leaving the vision tower with ordinary gradients:
+
+```python
+lang_only = ("ln:detach", "attn:half", "mlp:half", "act:identity")
+with lrp_rules(model, "attnlrp", filters={rule: is_lang for rule in lang_only}):
+    ...
+```
 
 ### Surveying model coverage (`lrp_coverage`)
 
@@ -392,7 +437,7 @@ architectures in `TransformerBridge`:
 | **Sparse Mixture-of-Experts (standard HF gated experts)** | `MixtralForCausalLM`, `Qwen2MoeForCausalLM`, `Qwen3MoeForCausalLM`, `OlmoeForCausalLM`, `DeepseekV2ForCausalLM`, `DeepseekV3ForCausalLM`, `GraniteMoeForCausalLM`, `PhiMoEForCausalLM`, `Ernie4_5_MoeForCausalLM`, `FlexOlmoForCausalLM`, `MiniMaxM2ForCausalLM` | `Qwen/Qwen3-30B-A3B`, `Qwen/Qwen1.5-MoE-A2.7B`, `mistralai/Mixtral-8x7B-v0.1`, `allenai/OLMoE-1B-7B-0924`, `deepseek-ai/DeepSeek-V2-Lite`, `deepseek-ai/DeepSeek-V3`, `ibm-granite/granite-3.1-3b-a800m-instruct`, `microsoft/Phi-3.5-MoE-instruct` | All 4 presets supported across eager and grouped-matmul expert backends (including shared experts and interleaved dense layers). Input and hook-point gradients match LXT; `"cplrp"` (`routing:detach`) conserves relevance exactly on MoE. |
 | **Masked & bidirectional encoders** | `BertForMaskedLM`, `BertLMHeadModel`, `RobertaForMaskedLM`, `LLaDAModelLM`, `DreamModel`, `GiddForDiffusionLM` | `google-bert/bert-base-uncased`, `FacebookAI/roberta-base`, `distilbert/distilroberta-base`, `GSAI-ML/LLaDA-8B-Base`, `Dream-org/Dream-v0-Base-7B` | All 4 presets supported. BERT and RoBERTa MLM-head activations (module or functional GELU) receive `act:identity` between `mlm_head` and `ln_final`. |
 | **Encoder-decoders (Seq2Seq & ASR)** | `T5ForConditionalGeneration`, `MT5ForConditionalGeneration`, `LongT5ForConditionalGeneration`, `T5GemmaForConditionalGeneration`, `BartForConditionalGeneration`, `MBartForConditionalGeneration`, `M2M100ForConditionalGeneration`, `MarianMTModel`, `BlenderbotForConditionalGeneration`, `PegasusForConditionalGeneration`, `LEDForConditionalGeneration`, `WhisperForConditionalGeneration` | `google-t5/t5-small`, `google/flan-t5-base`, `google/mt5-base`, `facebook/bart-large`, `facebook/nllb-200-distilled-600M`, `Helsinki-NLP/opus-mt-en-de`, `openai/whisper-small` | All 4 presets supported across encoder, decoder, and cross-attention stacks (including cached KV decoding when the cache was populated inside the `lrp_rules` block). |
-| **Vision, audio & multimodal models** | `ViTForImageClassification`, `ViTModel`, `DeiTForImageClassification`, `Dinov2Model`, `ASTForAudioClassification`, `HubertModel`, `Wav2Vec2Model`, `LlavaForConditionalGeneration`, `LlavaNextForConditionalGeneration`, `LlavaOnevisionForConditionalGeneration`, `Gemma3ForConditionalGeneration`, `Qwen2_5_VLForConditionalGeneration`, `Qwen3VLForConditionalGeneration`, `Qwen3VLMoeForConditionalGeneration`, `Mistral3ForConditionalGeneration`, `Idefics3ForConditionalGeneration`, `Glm4vForConditionalGeneration`, `Qwen2AudioForConditionalGeneration`, `AudioFlamingo3ForConditionalGeneration`, `GlmAsrForConditionalGeneration` | `google/vit-base-patch16-224`, `facebook/dinov2-base`, `MIT/ast-finetuned-audioset-10-10-0.4593`, `llava-hf/llava-1.5-7b-hf`, `google/gemma-3-4b-it`, `Qwen/Qwen2.5-VL-7B-Instruct`, `Qwen/Qwen3-VL-8B-Instruct`, `Qwen/Qwen2-Audio-7B-Instruct` | All 4 presets apply across both the sensory encoder tower, the multimodal projector (`VisionProjectionBridge`), and the language model backbone. |
+| **Vision, audio & multimodal models** | `ViTForImageClassification`, `ViTModel`, `DeiTForImageClassification`, `Dinov2Model`, `ASTForAudioClassification`, `HubertModel`, `Wav2Vec2Model`, `LlavaForConditionalGeneration`, `LlavaNextForConditionalGeneration`, `LlavaOnevisionForConditionalGeneration`, `Gemma3ForConditionalGeneration`, `Qwen2_5_VLForConditionalGeneration`, `Qwen3VLForConditionalGeneration`, `Qwen3VLMoeForConditionalGeneration`, `Mistral3ForConditionalGeneration`, `Idefics3ForConditionalGeneration`, `Qwen2AudioForConditionalGeneration`, `AudioFlamingo3ForConditionalGeneration`, `GlmAsrForConditionalGeneration` | `google/vit-base-patch16-224`, `facebook/dinov2-base`, `MIT/ast-finetuned-audioset-10-10-0.4593`, `llava-hf/llava-1.5-7b-hf`, `google/gemma-3-4b-it`, `Qwen/Qwen2.5-VL-7B-Instruct`, `Qwen/Qwen3-VL-8B-Instruct`, `Qwen/Qwen2-Audio-7B-Instruct` | All 4 presets apply across both the sensory encoder tower, the multimodal projector (`VisionProjectionBridge`), and the language model backbone. |
 
 ---
 

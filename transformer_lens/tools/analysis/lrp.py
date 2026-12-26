@@ -160,7 +160,7 @@ _UNDEFINED = {
         "detach",
     ): "QK^T is symmetric, with no factor to detach; you can use 'attn_av:detach'",
     ("attn_out", "half"): (
-        "the Half-rule on gated attention outputs is not implemented; you can use 'attn_out:detach'"
+        "the Half-rule on gated attention outputs is not implemented; use 'attn_out:detach'"
     ),
 }
 ALL_RULES: tuple[LRPRule, ...] = tuple(
@@ -409,6 +409,7 @@ _ACTIVATION_PATHS: tuple[str, ...] = (
     "activation",
     "gelu_impl",
     "intermediate.intermediate_act_fn",  # BERT and RoBERTa MLPs.
+    "mlp.1",  # Qwen2.5-VL multimodal patch merger Sequential(Linear, GELU, Linear).
 )
 _ACTIVATION_COMPONENTS = (BertPoolerBridge, VisionProjectionBridge)
 
@@ -423,7 +424,7 @@ def _activation(owner: nn.Module) -> Optional[nn.Module]:
         candidate: Any = owner
         for attr in path.split("."):
             candidate = getattr(candidate, attr, None)
-        if isinstance(candidate, nn.Module):
+        if isinstance(candidate, nn.Module) and (path != "mlp.1" or _is_activation(candidate)):
             return candidate
     return None
 
@@ -494,6 +495,13 @@ def _experts(module: nn.Module, rule: str) -> Optional[nn.Module]:
 def _activation_owner(module: nn.Module, rule: str) -> Optional[nn.Module]:
     """Return the underlying HF module that holds the activation of an MLP-like component."""
     dense = isinstance(module, MoEBridge) and module.bound_dense
+    if isinstance(module, VisionProjectionBridge):
+        hf = _unwrap(module)
+        # Multimodal projectors may be an MLP (LLaVA, Qwen-VL) or purely linear /
+        # pooling + norm with no activation module at all (Gemma 3, Idefics3).
+        if _activation(hf) is None and not any(_is_activation(m) for m in hf.modules()):
+            return None
+        return hf
     if isinstance(module, (MLPBridge, *_ACTIVATION_COMPONENTS)) or dense:
         return _unwrap(module)
     experts = _experts(module, rule)
@@ -1100,14 +1108,8 @@ class _Installer:
             self.hook(module, tripwire)
 
 
-def _install(
-    model: TransformerBridge,
-    inst: _Installer,
-    requested: Collection[LRPRule],
-    record: Optional[Callable[[LRPRule, nn.Module, LRPUnsupportedError], None]] = None,
-) -> None:
-    """Install ``requested`` rules on ``model``; if ``record`` is given, collect errors instead of raising."""
-    inst.shared_experts = {
+def _shared_expert_ids(model: nn.Module) -> set[int]:
+    return {
         id(child)
         for module in model.modules()
         if isinstance(module, MoEBridge)
@@ -1117,6 +1119,16 @@ def _install(
         )
         if child is not None
     }
+
+
+def _install(
+    model: TransformerBridge,
+    inst: _Installer,
+    requested: Collection[LRPRule],
+    record: Optional[Callable[[LRPRule, nn.Module, LRPUnsupportedError], None]] = None,
+) -> None:
+    """Install ``requested`` rules on ``model``; if ``record`` is given, collect errors instead of raising."""
+    inst.shared_experts = _shared_expert_ids(model)
     attention = [rule for rule in requested if rule.split(":")[0].startswith("attn")]
     for module in model.modules():
         for rule in requested:
@@ -1200,11 +1212,14 @@ def _unsupported(
     return found
 
 
-def _validated(rules: Optional[Collection[LRPRule]]) -> list[LRPRule]:
-    """Expand and validate ``rules`` into canonical ``site:effect`` strings."""
+def _parse_rules(
+    rules: Optional[Collection[LRPRule]],
+) -> tuple[list[LRPRule], dict[LRPRule, LRPRule]]:
+    """Expand ``rules`` into canonical ``site:effect`` strings and record their input tokens."""
     if isinstance(rules, str):
         if rules in PRESETS:
-            return list(PRESETS[rules])
+            expanded_preset = list(PRESETS[rules])
+            return expanded_preset, {cell: cell for cell in expanded_preset}
         raise LRPConfigError(
             f"rules must be a preset name from {tuple(PRESETS)} or a collection of rule "
             f"names, not the string {rules!r}; for a single rule pass [{rules!r}]."
@@ -1216,7 +1231,6 @@ def _validated(rules: Optional[Collection[LRPRule]]) -> list[LRPRule]:
             f"pass None for the default {DEFAULT_RULES}."
         )
     source: dict[LRPRule, LRPRule] = {}
-    cell_of: dict[str, LRPRule] = {}
     for rule in requested:
         prefix, colon, effect = str(rule).partition(":")
         matched = [site for site in _CELLS if site == prefix or site.startswith(prefix + "_")]
@@ -1239,21 +1253,79 @@ def _validated(rules: Optional[Collection[LRPRule]]) -> list[LRPRule]:
                 raise LRPConfigError(
                     f"{rule!r} and {source[cell]!r} both select {cell!r}; drop one."
                 )
-            site = cell.split(":")[0]
-            other = cell_of.get(site)
-            if other is not None:
-                raise LRPConfigError(
-                    f"{source[other]!r} and {rule!r} give the {_TARGETS[cell]} two effects "
-                    f"({other!r} and {cell!r}); keep one."
-                )
             source[cell] = rule
-            cell_of[site] = cell
+    return list(source), source
+
+
+def _target_component_names(model: nn.Module, site: str) -> list[str]:
+    """Return canonical names of components on ``model`` targeted by ``site``."""
+    shared_ids = _shared_expert_ids(model) if site in ("mlp", "shared_expert_mlp") else set()
+    names: list[str] = []
+    for module_name, module in model.named_modules():
+        if not isinstance(module, GeneralizedComponent):
+            continue
+        if site == "attn_av":
+            if not isinstance(module, AttentionBridge):
+                continue
+        elif site in ("mlp", "shared_expert_mlp"):
+            gate, out = _gate_and_out(module)
+            if (
+                gate is None
+                or out is None
+                or (id(module) in shared_ids) != (site == "shared_expert_mlp")
+            ):
+                continue
+        elif site in ("routing", "expert_mlp"):
+            if not (isinstance(module, MoEBridge) and _moe_candidate(module)):
+                continue
+        elif site == "shared_expert_out":
+            hf_mod = getattr(module, "original_component", None)
+            if not (
+                isinstance(module, MoEBridge)
+                and _moe_candidate(module)
+                and getattr(hf_mod, "_modules", {}).get("shared_expert_gate") is not None
+            ):
+                continue
+        else:
+            continue
+        names.append(_name(module, module_name))
+    return names
+
+
+def _check_conflicts(
+    model: nn.Module,
+    requested: list[LRPRule],
+    source: dict[LRPRule, LRPRule],
+    cell_filters: dict[LRPRule, NamesFilter],
+) -> None:
+    """Reject opposing site effects unless ``filters`` partition them onto disjoint components."""
+    conflicts: list[tuple[LRPRule, LRPRule, str, str]] = []
+    by_site: dict[str, LRPRule] = {}
+    for cell in requested:
+        site = cell.split(":")[0]
+        other = by_site.get(site)
+        if other is not None:
+            reason = (
+                f"{source[other]!r} and {source[cell]!r} give the {_TARGETS[cell]} two effects "
+                f"({other!r} and {cell!r})"
+            )
+            conflicts.append((other, cell, site, reason))
+        else:
+            by_site[site] = cell
     if "attn_av:detach" in source and "attn_qk:half" in source:
-        raise LRPConfigError(
+        reason = (
             "'attn_av:detach' detaches the pattern, which leaves no gradient through QK^T, "
-            "so 'attn_qk:half' would have no effect; drop one of the two."
+            "so 'attn_qk:half' would have no effect"
         )
-    return list(source)
+        conflicts.append(("attn_qk:half", "attn_av:detach", "attn_av", reason))
+
+    for cell_a, cell_b, target_site, reason in conflicts:
+        filter_a, filter_b = cell_filters.get(cell_a), cell_filters.get(cell_b)
+        if filter_a is None or filter_b is None:
+            raise LRPConfigError(f"{reason}; keep one, or filter both onto disjoint components.")
+        for comp_name in _target_component_names(model, target_site):
+            if _admits(filter_a, comp_name) and _admits(filter_b, comp_name):
+                raise LRPConfigError(f"{reason} on {comp_name!r}; make their filters disjoint.")
 
 
 def _validated_filters(
@@ -1453,8 +1525,14 @@ def lrp_coverage(
         LRPConfigError:
             If ``rules`` or ``filters`` is malformed or contains conflicting rules.
     """
-    groups = [[rule] for rule in ALL_RULES] if rules is None else [_validated(rules)]
-    cell_filters = _validated_filters([rule for group in groups for rule in group], filters)
+    if rules is None:
+        groups = [[rule] for rule in ALL_RULES]
+        cell_filters = _validated_filters(ALL_RULES, filters)
+    else:
+        parsed_rules, source = _parse_rules(rules)
+        cell_filters = _validated_filters(parsed_rules, filters)
+        _check_conflicts(model, parsed_rules, source, cell_filters)
+        groups = [parsed_rules]
     applied: dict[LRPRule, list[str]] = {}
     unsupported: dict[LRPRule, dict[str, str]] = {}
     excluded: dict[LRPRule, list[str]] = {}
@@ -1584,7 +1662,10 @@ def lrp_rules(
             Optional mapping from rule names (or site prefixes in ``rules``) to component
             name filters following TransformerLens's ``names_filter`` convention (a single
             component name, a sequence of names, or a boolean predicate). Excluded
-            components retain their ordinary PyTorch gradients.
+            components retain their ordinary PyTorch gradients. Opposing effects on the same
+            site (such as ``"attn:half"`` and ``"attn_av:detach"``) may be combined when
+            ``filters`` assign them to disjoint components (for example, language vs vision
+            branches of a multimodal model).
 
     Yields:
         Dictionary mapping each expanded ``"site:effect"`` rule to the list of canonical
@@ -1601,8 +1682,9 @@ def lrp_rules(
             If ``lrp_rules`` is already active on ``model``, or if a forward pass requiring
             gradients bypasses an installed rule (also a ``RuntimeError``).
     """
-    requested = _validated(rules)
+    requested, source = _parse_rules(rules)
     cell_filters = _validated_filters(requested, filters)
+    _check_conflicts(model, requested, source, cell_filters)
     tracked_modules = (model, model.original_model)
     if any(m in _ACTIVE_MODELS for m in tracked_modules):
         raise LRPRuntimeError(

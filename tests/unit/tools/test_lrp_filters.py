@@ -14,6 +14,8 @@ from tests.unit.tools.test_lrp import (
     _constant_gate_mlp,
     _divide_gradient,
     _input_grad,
+    _llava,
+    _tokens,
 )
 from tests.unit.tools.test_lrp_errors import _with_stub
 from transformer_lens.model_bridge.generalized_components import GatedRMSNormBridge
@@ -160,3 +162,114 @@ def test_coverage_reports_excluded_components() -> None:
     assert coverage.ok and coverage.applied["ln:detach"] == ["blocks.0.ln1"]
     assert len(coverage.excluded["ln:detach"]) == 4 and not coverage.excluded["act:identity"]
     assert "excluded 4" in str(coverage) and "excluded" in coverage.detail()
+
+
+def test_disjoint_filters_allow_opposing_effects_across_components() -> None:
+    # Block 0 gets AttnLRP (attn:half + mlp:half); block 1 gets CP-LRP (attn_av:detach + mlp:detach).
+    model = _bridge("llama")
+    in_b0 = lambda name: name.startswith("blocks.0.")
+    in_b1 = lambda name: name.startswith("blocks.1.")
+    rules = [
+        "ln:detach",
+        "act:identity",
+        "attn:half",
+        "mlp:half",
+        "attn_av:detach",
+        "mlp:detach",
+    ]
+    filters: dict[str, Any] = {
+        "attn:half": in_b0,
+        "mlp:half": in_b0,
+        "attn_av:detach": in_b1,
+        "mlp:detach": in_b1,
+    }
+    cov = lrp_coverage(model, rules, filters=filters)
+    assert cov.ok
+    assert cov.applied["attn_qk:half"] == ["blocks.0.attn"]
+    assert cov.applied["attn_av:detach"] == ["blocks.1.attn"]
+    assert cov.applied["mlp:half"] == ["blocks.0.mlp"]
+    assert cov.applied["mlp:detach"] == ["blocks.1.mlp"]
+    assert cov.applied["act:identity"] == ["blocks.0.mlp"]
+
+    _, grad, _ = _input_grad(model, rules, filters=filters)
+
+    # Independent oracle: lrp_rules handles only ln:detach, while block 0 manually divides
+    # QK/AV/MLP products by 2 + act identity and block 1 detaches pattern + constant MLP gate.
+    oracle_model = _bridge("llama")
+    hf_mlp_0 = oracle_model.blocks[0].mlp.original_component
+    hf_mlp_1 = oracle_model.blocks[1].mlp.original_component
+    setattr(hf_mlp_1, "forward", types.MethodType(_constant_gate_mlp, hf_mlp_1))
+    act_handle = hf_mlp_0.act_fn.register_forward_hook(
+        lambda m, args, y: args[0] * (y / args[0]).detach()
+    )
+    fwd_hooks = (
+        ("blocks.0.attn.hook_pattern", lambda t, hook: _divide_gradient(t, 4)),
+        ("blocks.0.attn.hook_v", lambda t, hook: _divide_gradient(t, 2)),
+        ("blocks.0.mlp.out.hook_in", lambda t, hook: _divide_gradient(t, 2)),
+        ("blocks.1.attn.hook_pattern", lambda t, hook: t.detach()),
+    )
+    try:
+        _, oracle, _ = _input_grad(oracle_model, ["ln:detach"], fwd_hooks=fwd_hooks)
+    finally:
+        act_handle.remove()
+    torch.testing.assert_close(grad, oracle, rtol=1e-12, atol=1e-12)
+
+
+def test_overlapping_or_half_filtered_opposing_effects_raise_config_error() -> None:
+    model = _bridge("llama")
+    # Filtering only one of two opposing rules still leaves them colliding on that component.
+    with pytest.raises(LRPConfigError, match="filter both onto disjoint components"):
+        with lrp_rules(
+            model,
+            ["attn:half", "attn_av:detach"],
+            filters={"attn:half": "blocks.0.attn"},
+        ):
+            pass
+    # Filtering both with an overlap names the colliding component.
+    with pytest.raises(LRPConfigError, match="two effects.*'blocks.0.attn'"):
+        with lrp_rules(
+            model,
+            ["attn:half", "attn_av:detach"],
+            filters={
+                "attn:half": ["blocks.0.attn"],
+                "attn_av:detach": ["blocks.0.attn", "blocks.1.attn"],
+            },
+        ):
+            pass
+    with pytest.raises(LRPConfigError, match="no gradient through QK\\^T.*'blocks.1.attn'"):
+        lrp_coverage(
+            model,
+            ["attn_qk:half", "attn_av:detach"],
+            filters={
+                "attn_qk:half": ["blocks.0.attn", "blocks.1.attn"],
+                "attn_av:detach": ["blocks.1.attn"],
+            },
+        )
+
+
+def test_multimodal_distinct_vision_and_language_rules() -> None:
+    import jaxtyping
+
+    model = _llava()
+    is_vision = lambda name: name.startswith("vision_")
+    is_lang = lambda name: not is_vision(name)
+    rules = ["ln:detach", "act:identity", "attn:half", "mlp:half", "attn_av:detach"]
+    filters: dict[str, Any] = {"attn:half": is_lang, "attn_av:detach": is_vision}
+
+    tokens = _tokens()
+    tokens[0, 1:5] = 49
+    pixels = torch.randn(1, 3, 28, 28, dtype=torch.float64, requires_grad=True)
+    jaxtyping.config.update("jaxtyping_disable", True)
+    try:
+        with lrp_rules(model, rules, filters=filters) as sites:
+            logit = model(tokens, pixel_values=pixels)[0, -1, 7]
+            (grad_mixed,) = torch.autograd.grad(logit, pixels)
+        with lrp_rules(model, "attnlrp"):
+            logit_attn = model(tokens, pixel_values=pixels)[0, -1, 7]
+            (grad_attnlrp,) = torch.autograd.grad(logit_attn, pixels)
+    finally:
+        jaxtyping.config.update("jaxtyping_disable", False)
+
+    assert all(s.startswith("blocks.") for s in sites["attn_qk:half"])
+    assert all(s.startswith("vision_encoder.") for s in sites["attn_av:detach"])
+    assert torch.isfinite(grad_mixed).all() and not torch.allclose(grad_mixed, grad_attnlrp)
